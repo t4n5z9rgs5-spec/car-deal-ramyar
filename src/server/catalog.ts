@@ -4,6 +4,8 @@ import type { PlateFacts } from "./carinfo.js";
 import { getSettings, kvGet, kvSet, type Db } from "./kv.js";
 import { computeProfit, haircutPct, riskScore } from "./profit.js";
 import { blendMarket, valueAgainst, type CompCar } from "./valuation.js";
+import { SUSPICIOUS_FLAG, valueCar, type MarketValue } from "./market.js";
+import { MARKET_COLUMNS, marketModel, rowToMarket } from "./market-store.js";
 
 export type UpsertMeta = {
   origin: "incremental" | "sweep" | "lookup";
@@ -15,8 +17,9 @@ export type UpsertMeta = {
 const INSERT_LISTING = `INSERT INTO listings (
     id, regno, heading, make, model, make_key, model_key, spec, year, mileage_mil, fuel, transmission,
     drive, engine_liters, engine_token, power_hp, price, price_ex_vat, segment, location, org_name, url,
-    image, published_at, first_seen_at, last_seen_at, origin, slice_key, last_sweep_id, needs_value, status, miss_count
-  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'active', 0)`;
+    image, published_at, first_seen_at, last_seen_at, origin, slice_key, last_sweep_id, needs_value, status, miss_count,
+    first_price, price_drops
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'active', 0, ?, 0)`;
 
 const UPDATE_LISTING = `UPDATE listings SET
     regno=?, heading=?, make=?, model=?, make_key=?, model_key=?, spec=?, year=?, mileage_mil=?, fuel=?,
@@ -24,7 +27,7 @@ const UPDATE_LISTING = `UPDATE listings SET
     segment=?, location=?, org_name=?, url=?, image=?, published_at=?, last_seen_at=?,
     slice_key=COALESCE(?, slice_key), last_sweep_id=COALESCE(?, last_sweep_id),
     needs_value=CASE WHEN ? = 1 THEN 1 ELSE needs_value END,
-    status='active', gone_at=NULL, miss_count=0
+    status='active', gone_at=NULL, miss_count=0, price_drops=COALESCE(price_drops, 0) + ?
     WHERE id=?`;
 
 /** Skriver bara nya bilar och sådant som faktiskt ändrats, för att hålla Turso-kvoten. */
@@ -67,7 +70,7 @@ export async function planUpsert(
           doc.id, doc.regno, doc.heading, doc.make, doc.model, doc.makeKey, doc.modelKey, doc.spec, doc.year,
           doc.mileageMil, doc.fuel, doc.transmission, doc.drive, doc.engineLiters, doc.engineToken, doc.powerHp,
           doc.price, doc.priceExVat, doc.segment, doc.location, doc.orgName, doc.url, doc.image, doc.publishedAt,
-          meta.now, meta.now, meta.origin, meta.sliceKey, meta.sweepId,
+          meta.now, meta.now, meta.origin, meta.sliceKey, meta.sweepId, doc.price,
         ],
       });
       if (doc.price != null) {
@@ -85,7 +88,8 @@ export async function planUpsert(
         doc.regno, doc.heading, doc.make, doc.model, doc.makeKey, doc.modelKey, doc.spec, doc.year, doc.mileageMil,
         doc.fuel, doc.transmission, doc.drive, doc.engineLiters, doc.engineToken, doc.powerHp, doc.price,
         doc.priceExVat, doc.segment, doc.location, doc.orgName, doc.url, doc.image, doc.publishedAt, meta.now,
-        meta.sliceKey, meta.sweepId, changed ? 1 : 0, doc.id,
+        meta.sliceKey, meta.sweepId, changed ? 1 : 0,
+        prior.price != null && doc.price != null && doc.price < prior.price ? 1 : 0, doc.id,
       ],
     });
     if (changed && doc.price != null) {
@@ -189,12 +193,12 @@ const POOL_COLUMNS = `id, regno, price, year, mileage_mil, fuel, transmission, f
 
 /**
  * Värderar många bilar med få anrop: en fråga för bilarna, en per modell för jämförelsepoolen
- * och en gemensam skrivning. Samma urval av jämförelser som tidigare, men utan ett nätverksanrop per bil.
+ * och en gemensam skrivning. Med en tränad marknadsmodell används den (hedonisk modell + liknande bilar);
+ * annars den klassiska jämförelsen.
  */
-export async function valueMany(db: Db, ids: string[], now = Date.now()): Promise<void> {
+export async function valueMany(db: Db, ids: string[], now = Date.now(), onlyChanged = false): Promise<number> {
   const unique = [...new Set(ids)];
-  if (!unique.length) return;
-  const settings = await getSettings(db);
+  if (!unique.length) return 0;
   const rows: Array<Record<string, any>> = [];
   for (let i = 0; i < unique.length; i += 200) {
     const chunk = unique.slice(i, i + 200);
@@ -205,60 +209,111 @@ export async function valueMany(db: Db, ids: string[], now = Date.now()): Promis
       )),
     );
   }
+  return valueRows(db, rows, now, onlyChanged);
+}
+
+/** Värderar alla aktiva bilar i en modell. Skriver bara de som ändrats märkbart. Används efter omträning. */
+export async function revalueModel(db: Db, makeKey: string, modelKey: string, now = Date.now()): Promise<number> {
+  const rows = await db.all<Record<string, any>>(
+    "SELECT * FROM listings WHERE status = 'active' AND make_key = ? AND model_key = ?",
+    makeKey,
+    modelKey,
+  );
+  return valueRows(db, rows, now, true);
+}
+
+const EMPTY_CLASSIC = {
+  reason: null as string | null,
+  blocketValue: null,
+  privateMedian: null,
+  dealerMedian: null,
+  p25: null,
+  p75: null,
+  compCount: 0,
+  compPrivate: 0,
+  compDealer: 0,
+  mileageSlope: null,
+  regressionUsed: false,
+  confidence: 0,
+  engineNote: "",
+};
+
+async function valueRows(db: Db, rows: Array<Record<string, any>>, now: number, onlyChanged: boolean): Promise<number> {
+  const settings = await getSettings(db);
   const statements: Statement[] = [];
   const groups = new Map<string, Array<Record<string, any>>>();
   for (const row of rows) {
     if (row.status !== "active") continue;
     const target = toComp(row);
     if (!target.makeKey || !target.modelKey) {
-      statements.push(
-        valueStatement(row, settings, now, {
-          reason: "Saknar märke eller modell",
-          blocketValue: null,
-          privateMedian: null,
-          dealerMedian: null,
-          p25: null,
-          p75: null,
-          compCount: 0,
-          compPrivate: 0,
-          compDealer: 0,
-          mileageSlope: null,
-          regressionUsed: false,
-          confidence: 0,
-          engineNote: "",
-        }),
-      );
+      statements.push(valueStatement(row, settings, now, { ...EMPTY_CLASSIC, reason: "Saknar märke eller modell" }, null));
       continue;
     }
     const key = `${target.makeKey}\u0000${target.modelKey}`;
-    groups.set(key, [...(groups.get(key) ?? []), row]);
+    const list = groups.get(key);
+    if (list) list.push(row);
+    else groups.set(key, [row]);
   }
+  const model = await marketModel(db);
   for (const members of groups.values()) {
     const first = toComp(members[0]);
     const years = members.map((row) => row.year).filter((year): year is number => typeof year === "number");
-    let pool: Array<ReturnType<typeof toComp>> = [];
+    let pool: Array<Record<string, any>> = [];
     if (years.length) {
-      pool = (
-        await db.all<Record<string, any>>(
-          `SELECT ${POOL_COLUMNS} FROM listings WHERE status = 'active' AND make_key = ? AND model_key = ?
-           AND price >= 2500 AND year BETWEEN ? AND ?`,
-          first.makeKey,
-          first.modelKey,
-          Math.min(...years) - 1,
-          Math.max(...years) + 1,
-        )
-      ).map(toComp);
+      pool = await db.all<Record<string, any>>(
+        `SELECT ${MARKET_COLUMNS}, url FROM listings WHERE make_key = ? AND model_key = ?
+         AND price >= 2500 AND year BETWEEN ? AND ?
+         AND (status = 'active' OR (status = 'gone' AND gone_at > ?))`,
+        first.makeKey,
+        first.modelKey,
+        Math.min(...years) - 2,
+        Math.max(...years) + 2,
+        now - 120 * 86_400_000,
+      );
     }
+    const classicPool = pool.filter((row) => row.status === "active").map(toComp);
+    const marketPool = pool.map(rowToMarket);
     for (const row of members) {
       const target = toComp(row);
       const year = target.year ?? 0;
-      const comps = pool.filter(
+      const comps = classicPool.filter(
         (comp) => comp.id !== target.id && comp.year != null && comp.year >= year - 1 && comp.year <= year + 1,
       );
-      statements.push(valueStatement(row, settings, now, valueAgainst(target, comps)));
+      const classic = valueAgainst(target, comps);
+      const market = model && row.year ? valueCar(model, rowToMarket(row), marketPool) : null;
+      const statement = valueStatement(row, settings, now, classic, market, model?.version ?? null);
+      if (onlyChanged && !materialChange(row, statement)) continue;
+      statements.push(statement);
     }
   }
   await db.batch(statements);
+  return statements.length;
+}
+
+/** Hoppar över skrivningar som inte ändrar något användaren ser. Håller Turso-kvoten. */
+function materialChange(row: Record<string, any>, statement: Statement): boolean {
+  const next = statementValues(statement);
+  if (row.needs_value) return true;
+  if ((row.unvalued_reason ?? null) !== (next.reason ?? null)) return true;
+  const oldValue = Number(row.blended_value ?? 0);
+  const newValue = Number(next.blended ?? 0);
+  if (!oldValue !== !newValue) return true;
+  if (oldValue && Math.abs(newValue - oldValue) / oldValue > 0.01) return true;
+  if (Math.abs(Number(row.confidence ?? 0) - Number(next.confidence ?? 0)) >= 3) return true;
+  if ((row.market_version ?? null) == null && next.version != null) return true;
+  return false;
+}
+
+const VALUE_SQL = `UPDATE listings SET needs_value=0, valued_at=?, comp_count=?, comp_private=?, comp_dealer=?,
+     blocket_value=?, private_median=?, dealer_median=?, p25=?, p75=?, mileage_slope=?, regression_used=?,
+     blended_value=?, spread_pct=?, confidence=?, unvalued_reason=?, suspicious=?, expected_sale=?,
+     net_profit=?, margin_pct=?, risk=?, moms=?, haircut_used=?, engine_note=?,
+     market_value=?, market_lo=?, market_hi=?, market_dealer=?, market_conf=?, market_level=?, market_comps=?,
+     market_flags=?, market_version=?, market_comps_json=? WHERE id=?`;
+
+function statementValues(statement: Statement) {
+  const a = statement.args;
+  return { blended: a[11], confidence: a[13], reason: a[14] as string | null, version: a[32] };
 }
 
 function valueStatement(
@@ -280,62 +335,85 @@ function valueStatement(
     confidence: number;
     engineNote: string;
   },
+  market: MarketValue | null,
+  version: string | null = null,
 ): Statement {
+  const classicValue = valued.blocketValue != null && Number.isFinite(valued.blocketValue) ? valued.blocketValue : null;
+  const useMarket = market != null && market.value > 0;
+  const base = useMarket ? market!.value : classicValue;
   const blend = blendMarket({
-    blocket: valued.blocketValue,
+    blocket: base,
     carinfoPrivate: row.carinfo_private,
     carinfoCompany: row.carinfo_company,
-    compCount: valued.compCount,
-    blocketConfidence: valued.confidence,
+    compCount: useMarket ? Math.max(market!.compCount, 12) : valued.compCount,
+    blocketConfidence: useMarket ? market!.confidence : valued.confidence,
     accuracy: row.carinfo_accuracy,
   });
-  const suspicious = valued.reason === "Misstänkt lågt pris";
-  const reason = blend.blended == null ? valued.reason ?? "Kunde inte värderas" : suspicious ? valued.reason : null;
+  const suspicious = useMarket
+    ? market!.flags.some((flag) => flag === SUSPICIOUS_FLAG || flag === "köpes eller byte")
+    : valued.reason === "Misstänkt lågt pris";
+  const baseReason = useMarket ? null : valued.reason;
+  const reason = blend.blended == null ? baseReason ?? "Kunde inte värderas" : suspicious ? "Misstänkt lågt pris" : null;
+  const confidence = useMarket ? Math.min(blend.confidence, market!.confidence + 12) : blend.confidence;
+  const p25 = useMarket ? market!.lo : valued.p25;
+  const p75 = useMarket ? market!.hi : valued.p75;
+  const compCount = useMarket ? market!.compCount : valued.compCount;
   const profit = priceRow(
     {
       ...row,
       blended_value: reason && reason !== "Misstänkt lågt pris" ? null : blend.blended,
       suspicious: suspicious ? 1 : 0,
-      p25: valued.p25,
-      p75: valued.p75,
-      comp_count: valued.compCount,
+      p25,
+      p75,
+      comp_count: compCount,
       mileage_mil: row.mileage_mil,
-      confidence: blend.confidence,
+      confidence,
       spread_pct: blend.spreadPct,
     },
     settings,
     now,
   );
   return {
-    sql: `UPDATE listings SET needs_value=0, valued_at=?, comp_count=?, comp_private=?, comp_dealer=?,
-     blocket_value=?, private_median=?, dealer_median=?, p25=?, p75=?, mileage_slope=?, regression_used=?,
-     blended_value=?, spread_pct=?, confidence=?, unvalued_reason=?, suspicious=?, expected_sale=?,
-     net_profit=?, margin_pct=?, risk=?, moms=?, haircut_used=?, engine_note=? WHERE id=?`,
+    sql: VALUE_SQL,
     args: [
-    now,
-    valued.compCount,
-    valued.compPrivate,
-    valued.compDealer,
-    valued.blocketValue,
-    valued.privateMedian,
-    valued.dealerMedian,
-    valued.p25,
-    valued.p75,
-    valued.mileageSlope,
-    valued.regressionUsed ? 1 : 0,
-    reason && reason !== "Misstänkt lågt pris" ? null : blend.blended,
-    blend.spreadPct,
-    blend.confidence,
-    reason,
-    suspicious ? 1 : 0,
-    profit.expectedSale,
-    profit.netProfit,
-    profit.marginPct,
-    profit.risk,
-    profit.moms,
-    profit.haircut,
-    valued.engineNote,
-    row.id,
+      now,
+      compCount,
+      valued.compPrivate,
+      valued.compDealer,
+      classicValue,
+      valued.privateMedian,
+      valued.dealerMedian,
+      p25,
+      p75,
+      valued.mileageSlope,
+      valued.regressionUsed ? 1 : 0,
+      reason && reason !== "Misstänkt lågt pris" ? null : blend.blended,
+      blend.spreadPct,
+      confidence,
+      reason,
+      suspicious ? 1 : 0,
+      profit.expectedSale,
+      profit.netProfit,
+      profit.marginPct,
+      profit.risk,
+      profit.moms,
+      profit.haircut,
+      useMarket ? market!.level : valued.engineNote,
+      useMarket ? market!.value : null,
+      useMarket ? market!.lo : null,
+      useMarket ? market!.hi : null,
+      useMarket ? market!.dealerValue : null,
+      useMarket ? market!.confidence : null,
+      useMarket ? market!.level : null,
+      useMarket ? market!.compCount : null,
+      useMarket ? JSON.stringify(market!.flags) : null,
+      useMarket ? version : null,
+      useMarket
+        ? JSON.stringify(
+            market!.comps.slice(0, 12).map((c) => [c.id, c.price, c.adjusted, c.year, c.mileageMil, c.segment === "Företag" ? 1 : 0, c.gone ? 1 : 0, c.weight]),
+          )
+        : null,
+      row.id,
     ],
   };
 }
@@ -472,11 +550,12 @@ export async function notifyReady(db: Db, now = Date.now()): Promise<Array<Recor
   return db.all(
     `SELECT id, heading, net_profit, price, location FROM listings
      WHERE status='active' AND notified_at IS NULL
-       AND unvalued_reason IS NULL AND net_profit >= ?
+       AND unvalued_reason IS NULL AND net_profit >= ? AND COALESCE(confidence, 0) >= ?
+       AND price <= COALESCE(market_lo, p25, price)
        AND first_seen_at >= ?
        AND (published_at IS NULL OR published_at >= ?)
      ORDER BY published_at DESC LIMIT 20`,
-    settings.profitThreshold, since, since - 15 * 60 * 1000,
+    settings.profitThreshold, settings.minConfidence, since, since - 15 * 60 * 1000,
   );
 }
 
@@ -643,7 +722,7 @@ export async function compsFor(db: Db, id: string, poolLimit = 400) {
   const target = toComp(row);
   const pool = (
     await db.all<Record<string, any>>(
-      `SELECT * FROM listings WHERE status = 'active' AND make_key = ? AND model_key = ?
+      `SELECT ${POOL_COLUMNS} FROM listings WHERE status = 'active' AND make_key = ? AND model_key = ?
        AND price >= 2500 AND year BETWEEN ? AND ? AND id != ?
        ORDER BY ABS(COALESCE(mileage_mil, 0) - ?) LIMIT ?`,
       target.makeKey,
@@ -656,6 +735,56 @@ export async function compsFor(db: Db, id: string, poolLimit = 400) {
     )
   ).map(toComp);
   const valued = valueAgainst(target, pool);
+  // Marknadsmodellens resultat och dess liknande bilar räknas i avläsningen och sparas på bilen.
+  // Webben läser dem bara, så en sida kostar nästan ingen CPU.
+  const stored = parseComps(row.market_comps_json);
+  let marketComps: Array<Record<string, any>> = [];
+  if (stored.length) {
+    const info = await db.all<Record<string, any>>(
+      `SELECT id, heading, location, url, spec, fuel, transmission, facts_gearbox FROM listings WHERE id IN (${stored.map(() => "?").join(",")})`,
+      ...stored.map((c) => c.id),
+    );
+    const byId = new Map(info.map((r) => [String(r.id), r]));
+    marketComps = stored.map((c) => {
+      const r = byId.get(c.id) ?? {};
+      return {
+        id: c.id,
+        heading: r.heading ?? null,
+        year: c.year,
+        mileageMil: c.mileageMil,
+        price: c.price,
+        adjusted: c.adjusted,
+        segment: c.dealer ? "Företag" : "Privat",
+        location: r.location ?? null,
+        url: r.url ?? null,
+        spec: r.spec ?? null,
+        fuel: r.fuel ?? null,
+        transmission: r.facts_gearbox ?? r.transmission ?? null,
+        gone: c.gone,
+        weight: c.weight,
+      };
+    });
+  }
+  let market = null;
+  if (row.market_value != null) {
+    const metaRaw = await kvGet(db, "market_meta");
+    const meta = metaRaw ? (JSON.parse(metaRaw) as { saleFactorN?: number; trainedAt?: number; n?: number }) : {};
+    const summaryRaw = await kvGet(db, "market_summary");
+    market = {
+      value: row.market_value,
+      lo: row.market_lo,
+      hi: row.market_hi,
+      dealerValue: row.market_dealer,
+      confidence: row.market_conf,
+      level: row.market_level,
+      flags: parseFlags(row.market_flags),
+      compCount: row.market_comps ?? 0,
+      carinfoCalibrated: meta.saleFactorN ?? 0,
+      trainedAt: meta.trainedAt ?? null,
+      trainedOn: meta.n ?? null,
+      summary: summaryRaw ? JSON.parse(summaryRaw) : null,
+    };
+  }
   return {
     engineNote: valued.engineNote,
     windowMil: valued.windowMil,
@@ -663,21 +792,39 @@ export async function compsFor(db: Db, id: string, poolLimit = 400) {
     mileageSlope: valued.mileageSlope,
     privateMedian: valued.privateMedian,
     dealerMedian: valued.dealerMedian,
-    comps: valued.comps.slice(0, 30).map((comp) => ({
-      id: comp.id,
-      heading: comp.heading,
-      year: comp.year,
-      mileageMil: comp.mileageMil,
-      price: comp.price,
-      adjusted: comp.adjusted,
-      segment: comp.segment,
-      location: comp.location,
-      url: comp.url,
-      spec: comp.spec,
-      fuel: comp.fuel,
-      transmission: comp.transmission,
-    })),
+    classicValue: valued.blocketValue,
+    market,
+    comps: market
+      ? marketComps
+      : valued.comps.slice(0, 30).map((comp) => ({
+          id: comp.id,
+          heading: comp.heading,
+          year: comp.year,
+          mileageMil: comp.mileageMil,
+          price: comp.price,
+          adjusted: comp.adjusted,
+          segment: comp.segment,
+          location: comp.location,
+          url: comp.url,
+          spec: comp.spec,
+          fuel: comp.fuel,
+          transmission: comp.transmission,
+          gone: false,
+          weight: null,
+        })),
   };
+}
+
+function parseComps(raw: unknown): Array<{ id: string; price: number; adjusted: number; year: number | null; mileageMil: number | null; dealer: boolean; gone: boolean; weight: number }> {
+  if (typeof raw !== "string" || !raw) return [];
+  try {
+    const list = JSON.parse(raw) as Array<[string, number, number, number | null, number | null, number, number, number]>;
+    return list.map(([id, price, adjusted, year, mileageMil, dealer, gone, weight]) => ({
+      id: String(id), price, adjusted, year, mileageMil, dealer: Boolean(dealer), gone: Boolean(gone), weight,
+    }));
+  } catch {
+    return [];
+  }
 }
 
 export async function updateDeal(
@@ -704,7 +851,18 @@ export async function updateDeal(
   if (patch.haircutPct !== undefined) {
     await db.run("UPDATE listings SET haircut_override=? WHERE id=?", patch.haircutPct, id);
   }
-  await valueMany(db, [id], Date.now());
+  // Kostnader och moms ändrar inte marknadsvärdet. Bara vinsten räknas om, utan ny värdering.
+  const row = await db.get<Record<string, any>>("SELECT * FROM listings WHERE id = ?", id);
+  if (!row) return;
+  if (row.valued_at == null) {
+    await valueMany(db, [id], Date.now());
+    return;
+  }
+  const profit = priceRow(row, await getSettings(db), Date.now());
+  await db.run(
+    "UPDATE listings SET expected_sale=?, net_profit=?, margin_pct=?, moms=?, risk=?, haircut_used=? WHERE id=?",
+    profit.expectedSale, profit.netProfit, profit.marginPct, profit.moms, profit.risk, profit.haircut, id,
+  );
 }
 
 export function toCard(row: Record<string, any>, taxDefault: TaxModel): DealCard {
@@ -747,7 +905,24 @@ export function toCard(row: Record<string, any>, taxDefault: TaxModel): DealCard
     waiting: Boolean(row.needs_value),
     taxModel: (row.tax_override as TaxModel | null) ?? tax,
     suspicious: Boolean(row.suspicious),
+    marketValue: row.market_value ?? null,
+    marketLo: row.market_lo ?? null,
+    marketHi: row.market_hi ?? null,
+    marketDealer: row.market_dealer ?? null,
+    marketConfidence: row.market_conf ?? null,
+    marketLevel: row.market_level ?? null,
+    marketFlags: parseFlags(row.market_flags),
   };
+}
+
+function parseFlags(raw: unknown): string[] {
+  if (typeof raw !== "string" || !raw) return [];
+  try {
+    const list = JSON.parse(raw);
+    return Array.isArray(list) ? list.map(String) : [];
+  } catch {
+    return [];
+  }
 }
 
 const STATS_TTL_MS = 60 * 60 * 1000;

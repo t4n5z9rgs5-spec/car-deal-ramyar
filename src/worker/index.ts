@@ -148,6 +148,7 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
       ...current,
       ...body,
       profitThreshold: cleanThreshold(body.profitThreshold, current.profitThreshold),
+      minConfidence: Math.max(0, Math.min(95, Math.round(Number(body.minConfidence ?? current.minConfidence) || 0))),
       costs: { ...current.costs, ...(body.costs ?? {}) },
       taxModel: body.taxModel === "vmb" || body.taxModel === "avdrag" || body.taxModel === "ingen" ? body.taxModel : current.taxModel,
     };

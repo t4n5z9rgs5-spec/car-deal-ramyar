@@ -18,6 +18,7 @@ import {
   quotaUsed,
   queueCarinfoCandidates,
   planUpsert,
+  revalueModel,
   saveCarinfoCache,
   syncAlerts,
   upsertListings,
@@ -28,6 +29,7 @@ import {
 } from "./catalog.js";
 import { getSettings, kvGet, kvSet, type Db } from "./db.js";
 import { assessHealth } from "./health.js";
+import { trainAndStore } from "./market-store.js";
 import { bootPlan, decidePage } from "./incremental.js";
 import { parseLookup } from "./lookup.js";
 export { parseLookup } from "./lookup.js";
@@ -165,6 +167,8 @@ async function tick(db: Db, blocket: BlocketClient, carinfo: CarinfoClient) {
     await raiseHealth(db);
     return;
   }
+  // Marknadsmodellen: tränas om dagligen (oftare medan databasen växer), sedan värderas allt om i små steg.
+  if (nextPollAt - Date.now() > 15_000 && (await marketMaintenance(db))) return;
   if (await sweepDue(db)) {
     runtime.phase = "fullt svep";
     await stepSweep(db, blocket);
@@ -183,6 +187,59 @@ async function tick(db: Db, blocket: BlocketClient, carinfo: CarinfoClient) {
   }
   await housekeeping(db, carinfo);
   if (valued === 0) await sleep(800);
+}
+
+let marketQueue: Array<{ make_key: string; model_key: string }> | null = null;
+let marketQueueVersion: string | null = null;
+let marketCheckAt = 0;
+const MARKET_RETRAIN_MS = 24 * 60 * 60 * 1000;
+const MARKET_GROWTH_MS = 2 * 60 * 60 * 1000;
+
+/** Returnerar true om den gjorde något (så att tick avslutas och nästa avläsning hinns med). */
+async function marketMaintenance(db: Db): Promise<boolean> {
+  if (marketQueue && marketQueue.length) {
+    runtime.phase = `värderar om med ny marknadsmodell (${marketQueue.length} modeller kvar)`;
+    const until = Date.now() + 5000;
+    let written = 0;
+    while (marketQueue.length && Date.now() < until) {
+      const next = marketQueue.shift()!;
+      written += await revalueModel(db, next.make_key, next.model_key);
+    }
+    if (written) await notifyDeals(db);
+    if (!marketQueue.length) {
+      await kvSet(db, "market_revalued", marketQueueVersion ?? "");
+      console.log(`marknadsmodell: omvärdering klar (${marketQueueVersion})`);
+      marketQueue = null;
+    }
+    return true;
+  }
+  if (Date.now() < marketCheckAt) return false;
+  marketCheckAt = Date.now() + 5 * 60_000;
+  const metaRaw = await kvGet(db, "market_meta");
+  const meta = metaRaw ? (JSON.parse(metaRaw) as { version: string; trainedAt: number; n: number }) : null;
+  const stats = await kvGet(db, "stats_json");
+  const active = stats ? Number((JSON.parse(stats) as { active?: number }).active ?? 0) : 0;
+  const age = meta ? Date.now() - meta.trainedAt : Infinity;
+  const due = !meta || age > MARKET_RETRAIN_MS || (active > meta.n * 1.3 && age > MARKET_GROWTH_MS);
+  let version = meta?.version ?? null;
+  if (due) {
+    runtime.phase = "tränar marknadsmodellen";
+    const summary = await trainAndStore(db);
+    if (!summary) return false;
+    console.log(
+      `marknadsmodell: ${summary.n} bilar, ${summary.groups} grupper, kontroll MdAPE ${summary.holdoutMdape?.toFixed(1)} % ` +
+        `täckning ${summary.holdoutCoverage?.toFixed(0)} %, Car.info-faktor ${summary.saleFactor.toFixed(3)} (n=${summary.carinfoN}), ${summary.ms} ms`,
+    );
+    version = summary.version;
+  } else if (!version || (await kvGet(db, "market_revalued")) === version) {
+    return false;
+  }
+  marketQueue = await db.all<{ make_key: string; model_key: string }>(
+    `SELECT make_key, model_key FROM listings WHERE status = 'active' AND make_key IS NOT NULL AND model_key IS NOT NULL
+     GROUP BY make_key, model_key ORDER BY MAX(COALESCE(net_profit, 0)) DESC`,
+  );
+  marketQueueVersion = version;
+  return true;
 }
 
 const BULK_NEW_PAGE = 30;
@@ -390,6 +447,8 @@ export function resetSweepMemory() {
   unsavedSteps = 0;
   nextPollAt = 0;
   lastHousekeepAt = 0;
+  marketQueue = null;
+  marketCheckAt = 0;
 }
 
 export async function flushSweep(db: Db) {

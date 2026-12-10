@@ -13,7 +13,7 @@ function canShow3d(): boolean {
 }
 import type { Costs, DealCard, DealView, Settings, SortKey, TaxModel } from "../shared/types";
 import { DEFAULT_SETTINGS } from "../shared/types";
-import { ago, api, AuthError, confidenceLabel, fetchDeals, kr, num, type DealDetail, type DealList } from "./api";
+import { ago, api, AuthError, confidenceLabel, fetchDeals, kr, num, type DealDetail, type DealList, type MarketInfo } from "./api";
 
 type Route =
   | { name: "hem" }
@@ -283,7 +283,8 @@ function Card({ deal, onOpen }: { deal: DealCard; onOpen: (id: string) => void }
       </div>
       {deal.unvaluedReason ? <span className="reason">{deal.unvaluedReason}</span> : (
         <p className="range">
-          {deal.compCount ?? 0} jämförelser · {confidenceLabel(deal.confidence)}
+          {sureDeal(deal) ? <span className="sure">Säkert fynd</span> : null}
+          {deal.compCount ?? 0} liknande · säkerhet {deal.confidence ?? "–"} ({confidenceLabel(deal.confidence)})
           {deal.p25 != null && deal.p75 != null ? ` · ${kr(deal.p25)}–${kr(deal.p75)}` : ""}
           {deal.carinfoValue != null ? " · Car.info inne" : ""}
         </p>
@@ -335,8 +336,10 @@ function Detail({ id, onBack }: { id: string; onBack: () => void }) {
           </div>
         </div>
         {deal.unvaluedReason ? <p className="reason">{deal.unvaluedReason}</p> : null}
+        {data.comps?.market ? <Valuation deal={deal} market={data.comps.market} /> : null}
         <div className="sources">
-          <div className="source"><span>Blocket, justerat</span><b>{kr(deal.blocketValue)}</b></div>
+          {deal.marketValue != null ? <div className="source"><span>Marknadsmodell, privat</span><b>{kr(deal.marketValue)}</b></div> : null}
+          <div className="source"><span>{deal.marketValue != null ? "Gamla Blocket-jämförelsen" : "Blocket, justerat"}</span><b>{kr(deal.blocketValue)}</b></div>
           <div className="source"><span>Car.info, köp av privat</span><b>{kr(deal.carinfoValue)}</b></div>
           <div className="source"><span>Car.info, köp av företag</span><b>{kr(deal.carinfoCompany)}</b></div>
           <div className="source"><span>Blandat marknadsvärde</span><b>{kr(deal.expectedSale)}</b></div>
@@ -396,7 +399,8 @@ function Detail({ id, onBack }: { id: string; onBack: () => void }) {
           </label>
           <button className="primary" type="submit">Spara kalkyl</button>
         </form>
-        <h3>Jämförbara annonser</h3>
+        <h3>{data.comps?.market ? "Liknande bilar" : "Jämförbara annonser"}</h3>
+        {data.comps?.market ? <p className="note">Priserna till höger är omräknade till den här bilens år, miltal, utrustning och privat försäljning. Bilarna överst liknar den mest.</p> : null}
         {data.comps?.comps.length ? (
           <>
             <div className="bars" aria-hidden="true">
@@ -409,7 +413,7 @@ function Detail({ id, onBack }: { id: string; onBack: () => void }) {
                 <a href={comp.url ?? "#"} target="_blank" rel="noreferrer">{comp.heading} {comp.year}</a>
                 <b>{kr(comp.price)}</b>
                 <span className="muted">{[comp.mileageMil != null ? `${num(comp.mileageMil)} mil` : null, comp.segment, comp.location, comp.spec].filter(Boolean).join(" · ")}</span>
-                <span className="muted">justerat {kr(comp.adjusted)}</span>
+                <span className="muted">{comp.gone ? "såld/borta · " : ""}omräknat {kr(comp.adjusted)}</span>
               </div>
             ))}
           </>
@@ -417,6 +421,50 @@ function Detail({ id, onBack }: { id: string; onBack: () => void }) {
         {deal.url ? <p><a href={deal.url} target="_blank" rel="noreferrer">Öppna annonsen på Blocket</a></p> : null}
       </div>
     </article>
+  );
+}
+
+/** Notisvillkoret: hög säkerhet och annonspriset under intervallets nedre gräns. */
+function sureDeal(deal: DealCard): boolean {
+  return (
+    !deal.unvaluedReason && deal.netProfit != null && deal.netProfit > 0 && (deal.confidence ?? 0) >= 70 &&
+    deal.price != null && deal.marketLo != null && deal.price <= deal.marketLo
+  );
+}
+
+function Valuation({ deal, market }: { deal: DealCard; market: MarketInfo }) {
+  const lo = Math.min(market.lo, deal.price ?? market.lo) * 0.97;
+  const hi = Math.max(market.hi, deal.price ?? market.hi) * 1.03;
+  const pos = (v: number) => `${Math.min(100, Math.max(0, ((v - lo) / Math.max(1, hi - lo)) * 100))}%`;
+  const conf = Math.max(0, Math.min(100, market.confidence));
+  return (
+    <section className="valuation">
+      <div className="val-head">
+        <div>
+          <span className="eyebrow">Marknadsvärde, privat försäljning</span>
+          <span className="val-num">{kr(market.value)}</span>
+          <span className="muted">Troligt spann {kr(market.lo)}–{kr(market.hi)} (8 av 10 bilar hamnar här)</span>
+        </div>
+        <div className="ring" style={{ background: `conic-gradient(var(--neon) ${conf * 3.6}deg, var(--bg-2) 0)` }}>
+          <div><b>{market.confidence}</b><span>säkerhet</span></div>
+        </div>
+      </div>
+      <div className="interval" aria-hidden="true">
+        <i className="band" style={{ left: pos(market.lo), width: `calc(${pos(market.hi)} - ${pos(market.lo)})` }} />
+        <i className="mid" style={{ left: pos(market.value) }} />
+        {deal.price != null ? <i className="ask" style={{ left: pos(deal.price) }} /> : null}
+      </div>
+      <div className="interval-legend muted"><span>▲ annonspris {kr(deal.price)}</span><span>| värde</span></div>
+      {sureDeal(deal) ? <p className="sure-line">Säkert fynd: annonspriset ligger under hela det troliga spannet. Du får notis om sådana bilar.</p> : null}
+      <p className="note">
+        Bygger på {num(market.trainedOn)} Blocket-annonser: en värdekurva för modellen (ålder och miltal), motor, kaross, utrustning,
+        säljartyp och region, plus {market.compCount} liknande bilar ({market.level}).
+        {market.carinfoCalibrated ? ` Nivån är kalibrerad mot ${market.carinfoCalibrated} Car.info-värderingar.` : ""}
+        {market.summary?.holdoutMdape != null ? ` Vid test på bilar modellen inte sett var mittfelet ${num(market.summary.holdoutMdape, 1)} procent.` : ""}
+        {` Handlarpris för samma bil ungefär ${kr(market.dealerValue)}.`}
+      </p>
+      {market.flags.length ? <div className="flags">{market.flags.map((flag) => <span className="chip warnchip" key={flag}>{flag}</span>)}</div> : null}
+    </section>
   );
 }
 
@@ -605,6 +653,16 @@ function SettingsView({ onChanged }: { onChanged: () => void }) {
           <input type="checkbox" checked={settings.notifyEnabled} onChange={(event) => setSettings({ ...settings, notifyEnabled: event.target.checked })} />
           Skicka notis för varje nytt fynd
         </label>
+        <label>
+          Notis bara när värderingen är säker
+          <select value={settings.minConfidence ?? 70} onChange={(event) => setSettings({ ...settings, minConfidence: Number(event.target.value) })}>
+            <option value={60}>Säkerhet 60 eller mer (fler notiser, fler fel)</option>
+            <option value={70}>Säkerhet 70 eller mer (rekommenderat)</option>
+            <option value={75}>Säkerhet 75 eller mer (färre, säkrare)</option>
+            <option value={80}>Säkerhet 80 eller mer (bara de säkraste)</option>
+          </select>
+        </label>
+        <p className="note">Notisen kräver också att annonspriset ligger under hela det troliga värdespannet. Alla bilar över vinstgränsen syns ändå i Fynd-listan.</p>
         {saved ? <p>{saved}</p> : null}
         <button className="primary" type="submit">Spara</button>
       </form>

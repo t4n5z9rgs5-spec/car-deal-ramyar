@@ -289,3 +289,33 @@ input[type="checkbox"] { width: auto; min-height: 24px; }
 .threshold-card .chip { background: transparent; color: #f6f1e7; border-color: #f6f1e7; }
 .threshold-card .chip.on { background: var(--neon); color: #111; border-color: var(--neon); }
 .threshold-card button.primary:disabled { opacity: 0.4; }
+
+/* Marknadsvärdering */
+.valuation {
+  margin: 14px 0;
+  padding: 16px;
+  border-radius: 18px;
+  background: linear-gradient(145deg, #111 0%, #262626 100%);
+  color: #f6f1e7;
+  box-shadow: 0 22px 44px rgba(0, 0, 0, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  transform: perspective(900px) rotateX(2deg);
+}
+.valuation .muted, .valuation .note { color: #bdbdbd; }
+.valuation .eyebrow { color: var(--neon); }
+.val-head { display: flex; justify-content: space-between; gap: 12px; align-items: center; }
+.val-head > div:first-child { display: grid; gap: 4px; }
+.val-num { font-family: var(--serif); font-size: clamp(30px, 9vw, 44px); font-weight: 700; letter-spacing: -0.04em; }
+.ring { width: 78px; height: 78px; border-radius: 50%; display: grid; place-items: center; flex: none; box-shadow: 0 0 22px rgba(198, 255, 58, 0.25); }
+.ring > div { width: 62px; height: 62px; border-radius: 50%; background: #151515; display: grid; place-items: center; align-content: center; }
+.ring b { font-size: 22px; line-height: 1; }
+.ring span { font-size: 10px; color: #bdbdbd; }
+.interval { position: relative; height: 14px; margin: 18px 4px 6px; background: #333; border-radius: 99px; }
+.interval .band { position: absolute; top: 0; bottom: 0; background: rgba(198, 255, 58, 0.45); border-radius: 99px; }
+.interval .mid { position: absolute; top: -4px; bottom: -4px; width: 3px; margin-left: -1px; background: var(--neon); border-radius: 2px; }
+.interval .ask { position: absolute; top: 16px; width: 0; height: 0; margin-left: -7px; border-left: 7px solid transparent; border-right: 7px solid transparent; border-bottom: 10px solid #fff; }
+.interval-legend { display: flex; justify-content: space-between; font-size: 12px; margin-top: 10px; }
+.sure, .sure-line { color: var(--ink); background: var(--neon); border-radius: 99px; font-weight: 650; }
+.sure { padding: 2px 8px; margin-right: 6px; font-size: 12px; }
+.sure-line { padding: 8px 12px; border-radius: 12px; margin: 12px 0 0; }
+.flags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.chip.warnchip { background: var(--amber-soft); color: var(--amber); border-color: transparent; }

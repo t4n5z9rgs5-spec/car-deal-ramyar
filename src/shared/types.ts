@@ -51,6 +51,13 @@ export type DealCard = {
   waiting: boolean;
   taxModel: TaxModel;
   suspicious: boolean;
+  marketValue: number | null;
+  marketLo: number | null;
+  marketHi: number | null;
+  marketDealer: number | null;
+  marketConfidence: number | null;
+  marketLevel: string | null;
+  marketFlags: string[];
 };
 
 export type Settings = {
@@ -64,6 +71,8 @@ export type Settings = {
   carinfoDailyQuota: number;
   carinfoPlateQuota: number;
   notifyEnabled: boolean;
+  /** Notiser bara när värderingens säkerhet (0-100) är minst detta. */
+  minConfidence: number;
 };
 
 export const DEFAULT_COSTS: Costs = {
@@ -86,6 +95,7 @@ export const DEFAULT_SETTINGS: Settings = {
   carinfoDailyQuota: 12,
   carinfoPlateQuota: 30,
   notifyEnabled: true,
+  minConfidence: 70,
 };
 
 /** Minsta vinst i kr. Heltal mellan 0 och 1 000 000, annars behålls det gamla värdet. */

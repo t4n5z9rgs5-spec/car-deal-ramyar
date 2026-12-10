@@ -52,6 +52,23 @@ export type CompRow = {
   spec: string | null;
   fuel: string | null;
   transmission: string | null;
+  gone?: boolean;
+  weight?: number | null;
+};
+
+export type MarketInfo = {
+  value: number;
+  lo: number;
+  hi: number;
+  dealerValue: number;
+  confidence: number;
+  level: string;
+  flags: string[];
+  compCount: number;
+  carinfoCalibrated: number;
+  trainedAt: number | null;
+  trainedOn: number | null;
+  summary: { holdoutMdape: number | null; holdoutCoverage: number | null } | null;
 };
 
 export type DealDetail = {
@@ -67,6 +84,8 @@ export type DealDetail = {
     mileageSlope: number | null;
     privateMedian: number | null;
     dealerMedian: number | null;
+    classicValue?: number | null;
+    market?: MarketInfo | null;
     comps: CompRow[];
   } | null;
 };

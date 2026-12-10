@@ -199,6 +199,7 @@ app.put("/api/settings", async (request) => {
     staleMaxExtra: clamp(body.staleMaxExtra ?? current.staleMaxExtra, 0, 30),
     carinfoDailyQuota: clamp(body.carinfoDailyQuota ?? current.carinfoDailyQuota, 0, 50),
     carinfoPlateQuota: clamp(body.carinfoPlateQuota ?? current.carinfoPlateQuota, 0, 80),
+    minConfidence: clamp(body.minConfidence ?? current.minConfidence, 0, 95),
     taxModel: body.taxModel === "vmb" || body.taxModel === "avdrag" || body.taxModel === "ingen" ? body.taxModel : current.taxModel,
   };
   await saveSettings(db, next);

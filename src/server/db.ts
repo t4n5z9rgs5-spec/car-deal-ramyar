@@ -7,7 +7,32 @@ export { getSettings, kvGet, kvSet, saveSettings } from "./kv.js";
 /** SQLite-fil lokalt, eller Turso när TURSO_DATABASE_URL är satt. */
 export async function openDatabase(file: string): Promise<Db> {
   const remote = process.env.TURSO_DATABASE_URL;
-  return openSql(remote && file !== ":memory:" ? remote : file, SCHEMA);
+  const db = await openSql(remote && file !== ":memory:" ? remote : file, SCHEMA);
+  await migrate(db);
+  return db;
+}
+
+/** Kolumner som kommit till efter första versionen. Läggs till om de saknas. */
+const ADDED_COLUMNS: Array<[string, string]> = [
+  ["price_drops", "INTEGER DEFAULT 0"],
+  ["first_price", "INTEGER"],
+  ["market_value", "INTEGER"],
+  ["market_lo", "INTEGER"],
+  ["market_hi", "INTEGER"],
+  ["market_dealer", "INTEGER"],
+  ["market_conf", "INTEGER"],
+  ["market_level", "TEXT"],
+  ["market_comps", "INTEGER"],
+  ["market_flags", "TEXT"],
+  ["market_version", "TEXT"],
+  ["market_comps_json", "TEXT"],
+];
+
+export async function migrate(db: Db) {
+  const have = new Set((await db.all<{ name: string }>("PRAGMA table_info(listings)")).map((row) => row.name));
+  for (const [name, type] of ADDED_COLUMNS) {
+    if (!have.has(name)) await db.exec(`ALTER TABLE listings ADD COLUMN ${name} ${type}`);
+  }
 }
 
 const SCHEMA = `
