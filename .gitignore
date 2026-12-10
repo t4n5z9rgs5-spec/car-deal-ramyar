@@ -1,6 +1,15 @@
 node_modules
 dist
-data
+data/
 .env
+.env.*
+!.env.example
 *.log
 .DS_Store
+*.db
+*.sqlite
+*.sqlite3
+vapid.json
+password.json
+generated-password.txt
+carinfo-cookies.json
