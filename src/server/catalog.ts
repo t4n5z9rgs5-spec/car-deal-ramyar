@@ -80,7 +80,8 @@ export async function planUpsert(
       continue;
     }
     const changed = prior.price !== doc.price || prior.mileage_mil !== doc.mileageMil;
-    const sameSweep = (prior.last_sweep_id ?? null) === meta.sweepId && (meta.sliceKey == null || prior.slice_key === meta.sliceKey);
+    // Avläsningen (utan svep) skriver inget för en oförändrad annons. Svepet märker den en gång per svep.
+    const sameSweep = meta.sweepId == null || ((prior.last_sweep_id ?? null) === meta.sweepId && (meta.sliceKey == null || prior.slice_key === meta.sliceKey));
     if (!changed && sameSweep) continue;
     statements.push({
       sql: UPDATE_LISTING,
@@ -298,8 +299,8 @@ function materialChange(row: Record<string, any>, statement: Statement): boolean
   const oldValue = Number(row.blended_value ?? 0);
   const newValue = Number(next.blended ?? 0);
   if (!oldValue !== !newValue) return true;
-  if (oldValue && Math.abs(newValue - oldValue) / oldValue > 0.01) return true;
-  if (Math.abs(Number(row.confidence ?? 0) - Number(next.confidence ?? 0)) >= 3) return true;
+  if (oldValue && Math.abs(newValue - oldValue) / oldValue > 0.03) return true;
+  if (Math.abs(Number(row.confidence ?? 0) - Number(next.confidence ?? 0)) >= 5) return true;
   if ((row.market_version ?? null) == null && next.version != null) return true;
   return false;
 }
@@ -551,6 +552,7 @@ export async function notifyReady(db: Db, now = Date.now()): Promise<Array<Recor
     `SELECT id, heading, net_profit, price, location FROM listings
      WHERE status='active' AND notified_at IS NULL
        AND unvalued_reason IS NULL AND net_profit >= ? AND COALESCE(confidence, 0) >= ?
+       AND (market_version IS NOT NULL OR NOT EXISTS (SELECT 1 FROM kv WHERE key = 'market_meta'))
        AND price <= COALESCE(market_lo, p25, price)
        AND first_seen_at >= ?
        AND (published_at IS NULL OR published_at >= ?)
@@ -647,8 +649,12 @@ export async function listDeals(
   const where: string[] = ["status = 'active'"];
   const args: Array<string | number> = [];
   if (query.view === "fynd") {
-    where.push("unvalued_reason IS NULL AND needs_value = 0 AND net_profit >= ?");
-    args.push(settings.profitThreshold);
+    // Bara säkra fynd: ny marknadsmodell, hög säkerhet och vinst över tröskeln.
+    where.push("unvalued_reason IS NULL AND needs_value = 0 AND net_profit >= ? AND (market_version IS NOT NULL OR NOT EXISTS (SELECT 1 FROM kv WHERE key = 'market_meta')) AND COALESCE(confidence, 0) >= ?");
+    args.push(settings.profitThreshold, settings.minConfidence);
+  } else if (query.view === "osakra") {
+    where.push("unvalued_reason IS NULL AND needs_value = 0 AND net_profit >= ? AND ((market_version IS NULL AND EXISTS (SELECT 1 FROM kv WHERE key = 'market_meta')) OR COALESCE(confidence, 0) < ?)");
+    args.push(settings.profitThreshold, settings.minConfidence);
   } else if (query.view === "unvalued") {
     where.push("(needs_value = 1 OR unvalued_reason IS NOT NULL)");
   }

@@ -9,7 +9,7 @@ export type Costs = {
   ovrigt: number;
 };
 
-export type DealView = "fynd" | "unvalued" | "all";
+export type DealView = "fynd" | "osakra" | "unvalued" | "all";
 
 export type SortKey = "newest" | "profit" | "margin" | "price" | "risk";
 

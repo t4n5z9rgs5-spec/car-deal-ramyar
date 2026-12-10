@@ -50,3 +50,11 @@ jobs:
           git add heartbeat.txt
           git commit -m "heartbeat" || exit 0
           git push origin crawl-heartbeat
+      - name: Start a new run if this one failed
+        # The concurrency group keeps the new run waiting until this job has ended, so there is never more than one crawl.
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          sleep 20
+          gh workflow run crawl.yml --ref "${GITHUB_REF_NAME:-main}" --repo "$GITHUB_REPOSITORY"

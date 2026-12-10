@@ -11,3 +11,6 @@ run_worker_first = true
 
 [vars]
 PUBLIC_URL = "https://car-deal.car-deal-ramyar.workers.dev"
+
+[triggers]
+crons = ["*/5 * * * *"]

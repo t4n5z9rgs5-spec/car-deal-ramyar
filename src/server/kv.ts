@@ -8,7 +8,23 @@ export async function kvGet(db: Db, key: string): Promise<string | null> {
   return row?.value ?? null;
 }
 
+/** Nycklar som ofta får samma värde igen. Skrivs bara när värdet ändrats, så att Turso slipper en skrivning per minut. */
+const SKIP_UNCHANGED = new Set(["blocket_total", "last_poll_pages", "last_poll_new", "incremental_cap", "seen_overlap", "blocket_blocked_until", "ever_completed_sweep"]);
+const lastWritten = new WeakMap<object, Map<string, string>>();
+
 export async function kvSet(db: Db, key: string, value: string) {
+  if (SKIP_UNCHANGED.has(key)) {
+    let seen = lastWritten.get(db);
+    if (!seen) lastWritten.set(db, (seen = new Map()));
+    if (seen.get(key) === value) return;
+    await db.run(
+      "INSERT INTO kv(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE value != excluded.value",
+      key,
+      value,
+    );
+    seen.set(key, value);
+    return;
+  }
   await db.run(
     "INSERT INTO kv(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
     key,

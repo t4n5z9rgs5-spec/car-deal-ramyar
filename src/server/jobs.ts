@@ -29,6 +29,7 @@ import {
 } from "./catalog.js";
 import { getSettings, kvGet, kvSet, type Db } from "./db.js";
 import { assessHealth } from "./health.js";
+import { dbStats } from "./sql-client.js";
 import { trainAndStore } from "./market-store.js";
 import { bootPlan, decidePage } from "./incremental.js";
 import { parseLookup } from "./lookup.js";
@@ -127,14 +128,32 @@ export function stopJobs() {
 export async function crawlUntil(db: Db, blocket: BlocketClient, carinfo: CarinfoClient, deadlineMs: number) {
   stopped = false;
   runtime.phase = "hämtar ikapp nya annonser";
+  let failures = 0;
   while (!stopped && Date.now() < deadlineMs) {
     const before = Date.now();
-    await tick(db, blocket, carinfo);
+    try {
+      await tick(db, blocket, carinfo);
+      failures = 0;
+    } catch (error) {
+      // Inget enskilt fel får avsluta processen. Logga, vänta en stund och fortsätt.
+      failures += 1;
+      const wait = Math.min(60_000, 3000 * 2 ** Math.min(failures - 1, 5));
+      runtime.lastError = error instanceof Error ? error.message : String(error);
+      runtime.phase = "fel, försöker igen";
+      console.log(`tick: fel nr ${failures}, väntar ${Math.round(wait / 1000)} s: ${String(runtime.lastError).slice(0, 200)}`);
+      await sleep(Math.min(wait, Math.max(0, deadlineMs - Date.now())));
+      continue;
+    }
     if (Date.now() - before < 200) await sleep(400);
   }
-  await flushSweep(db);
+  try {
+    await flushSweep(db);
+  } catch (error) {
+    console.log(`flushSweep: ${String((error as Error)?.message ?? error).slice(0, 200)}`);
+  }
 }
 
+let blockedNoteAt = 0;
 let lastHousekeepAt = 0;
 const HOUSEKEEP_MS = 60_000;
 
@@ -154,6 +173,10 @@ async function housekeeping(db: Db, carinfo: CarinfoClient, force = false) {
 async function tick(db: Db, blocket: BlocketClient, carinfo: CarinfoClient) {
   if (blocket.blocked()) {
     runtime.phase = "Blocket har pausat oss. Vi väntar, utan att byta identitet.";
+    if (Date.now() - blockedNoteAt > 10 * 60_000) {
+      blockedNoteAt = Date.now();
+      await kvSet(db, "blocket_blocked_until", String(Date.now() + 15 * 60_000)).catch(() => undefined);
+    }
     await sleep(5000);
     await raiseHealth(db);
     return;
@@ -168,10 +191,12 @@ async function tick(db: Db, blocket: BlocketClient, carinfo: CarinfoClient) {
     return;
   }
   // Marknadsmodellen: tränas om dagligen (oftare medan databasen växer), sedan värderas allt om i små steg.
-  if (nextPollAt - Date.now() > 15_000 && Date.now() > marketBackoffUntil) {
+  if (nextPollAt - Date.now() > 15_000 && Date.now() > marketBackoffUntil && Date.now() - marketChunkEndedAt > 4000) {
     // Fel i marknadsmodellen får aldrig stoppa avläsningen eller svepet.
     try {
-      if (await marketMaintenance(db)) return;
+      const did = await marketMaintenance(db);
+      marketChunkEndedAt = Date.now();
+      if (did) return;
     } catch (error) {
       marketBackoffUntil = Date.now() + 20 * 60 * 1000;
       marketQueue = null;
@@ -204,6 +229,8 @@ let marketCheckAt = 0;
 const MARKET_RETRAIN_MS = 24 * 60 * 60 * 1000;
 const MARKET_GROWTH_MS = 2 * 60 * 60 * 1000;
 let marketBackoffUntil = 0;
+/** Efter varje omvärderingssteg får svepet gå minst fyra sekunder, annars svälter omvärderingen svepet. */
+let marketChunkEndedAt = 0;
 
 /** Returnerar true om den gjorde något (så att tick avslutas och nästa avläsning hinns med). */
 async function marketMaintenance(db: Db): Promise<boolean> {
@@ -432,8 +459,8 @@ let unsavedSteps = 0;
 const SAVE_EVERY_STEPS = 8;
 let prefetched: { key: string; promise: Promise<SearchPage> } | null = null;
 /** Vad den pågående skivan hittills läst, så att slutkontrollen inte behöver en fråga till databasen. */
-let sliceSeen: { key: string; ids: Set<string>; models: Map<string, { make_key: string; model_key: string }>; complete: boolean } | null = null;
-const timing = { blocketMs: 0, startedAt: Date.now(), pages: 0 };
+let sliceSeen: { key: string; ids: Set<string>; models: Map<string, { make_key: string; model_key: string }>; complete: boolean; touched: number } | null = null;
+const timing: { blocketMs: number; startedAt: number; pages: number; mark?: { at: number; pages: number; calls: number; dbMs: number } } = { blocketMs: 0, startedAt: Date.now(), pages: 0 };
 
 function markStep(sweep: SweepRow): Statement[] {
   unsavedSteps += 1;
@@ -532,7 +559,7 @@ async function stepSweep(db: Db, blocket: BlocketClient) {
   if (!done) prefetchPage(blocket, sweep.id, slice, pageNo + 1);
   else if (cursor.index + 1 < cursor.slices.length) prefetchPage(blocket, sweep.id, cursor.slices[cursor.index + 1], 1);
   if (pageNo === 1 || !sliceSeen || sliceSeen.key !== slice.key) {
-    sliceSeen = { key: slice.key, ids: new Set(), models: new Map(), complete: pageNo === 1 };
+    sliceSeen = { key: slice.key, ids: new Set(), models: new Map(), complete: pageNo === 1, touched: 0 };
   }
   if (page.pagingCurrent === pageNo) {
     for (const doc of page.docs) {
@@ -540,17 +567,17 @@ async function stepSweep(db: Db, blocket: BlocketClient) {
       if (doc.makeKey && doc.modelKey) sliceSeen.models.set(`${doc.makeKey}|${doc.modelKey}`, { make_key: doc.makeKey, model_key: doc.modelKey });
     }
   }
-  const planned =
+  const plan =
     page.pagingCurrent === pageNo
-      ? (
-          await planUpsert(db, page.docs, {
-            origin: "sweep",
-            sweepId: sweep.id,
-            sliceKey: slice.key,
-            now: Date.now(),
-          })
-        ).statements
-      : [];
+      ? await planUpsert(db, page.docs, {
+          origin: "sweep",
+          sweepId: sweep.id,
+          sliceKey: slice.key,
+          now: Date.now(),
+        })
+      : { touched: [] as string[], statements: [] as Statement[] };
+  const planned = plan.statements;
+  if (sliceSeen && sliceSeen.key === slice.key) sliceSeen.touched += plan.touched.length;
   if (!done) {
     cursor.page = pageNo + 1;
     // Sidans skrivningar och (ibland) pekaren går i ett enda anrop till databasen.
@@ -561,9 +588,19 @@ async function stepSweep(db: Db, blocket: BlocketClient) {
     return;
   }
   let fetched: number;
+  let gapsResolved = false;
   if (sliceSeen && sliceSeen.key === slice.key && sliceSeen.complete) {
     fetched = sliceSeen.ids.size;
-    await db.batch(planned);
+    if (!sliceMismatch(slice.reported, fetched) && !(slice.force && slice.reported > SLICE_CAP)) {
+      // Sidans skrivningar och markeringen att glappet är löst går i samma anrop.
+      await db.batch([
+        ...planned,
+        { sql: "UPDATE gaps SET resolved_at = ? WHERE slice_key = ? AND resolved_at IS NULL", args: [Date.now(), slice.key] },
+      ]);
+      gapsResolved = true;
+    } else {
+      await db.batch(planned);
+    }
   } else {
     await db.batch(planned);
     fetched = (await db.get<{ n: number }>("SELECT COUNT(*) AS n FROM listings WHERE last_sweep_id = ? AND slice_key = ?", sweep.id, slice.key))?.n ?? 0;
@@ -582,9 +619,14 @@ async function stepSweep(db: Db, blocket: BlocketClient) {
     cursor.page = 1;
     await saveSweep(db, sweep);
   } else {
-    await db.run("UPDATE gaps SET resolved_at = ? WHERE slice_key = ? AND resolved_at IS NULL", Date.now(), slice.key);
+    if (!gapsResolved) await db.run("UPDATE gaps SET resolved_at = ? WHERE slice_key = ? AND resolved_at IS NULL", Date.now(), slice.key);
     // Skivan är komplett i databasen, så nu går det att värdera dess modeller på riktigt.
-    await valueSlice(db, sweep.id, slice.key, models);
+    // Bara skivor där något är nytt eller ändrat behöver värderas. Resten tas av valuePending.
+    if (!sliceSeen || sliceSeen.key !== slice.key || !sliceSeen.complete || sliceSeen.touched > 0) {
+      await valueSlice(db, sweep.id, slice.key, models);
+    } else if (sweep.pages % 20 === 0) {
+      await valuePending(db, 150);
+    }
     cursor.index += 1;
     cursor.page = 1;
     await db.batch(markStep(sweep));
@@ -595,10 +637,15 @@ async function stepSweep(db: Db, blocket: BlocketClient) {
 }
 
 function progressNote(): string {
-  const elapsed = Math.max(1, Date.now() - timing.startedAt);
-  const perMinute = (timing.pages / elapsed) * 60_000;
+  const now = Date.now();
+  const recent = timing.mark ?? { at: timing.startedAt, pages: 0, calls: 0, dbMs: 0 };
+  const dPages = Math.max(1, timing.pages - recent.pages);
+  const perMinute = (dPages / Math.max(1, now - recent.at)) * 60_000;
   const wait = timing.pages ? Math.round(timing.blocketMs / timing.pages) : 0;
-  return `(${perMinute.toFixed(1)} sidor/min, Blocket väntan ${wait} ms/sida)`;
+  const note = `(${perMinute.toFixed(1)} sidor/min senaste, ${((timing.pages / Math.max(1, now - timing.startedAt)) * 60_000).toFixed(1)} totalt, ` +
+    `Blocket väntan ${wait} ms/sida, databas ${Math.round((dbStats.ms - recent.dbMs) / dPages)} ms och ${((dbStats.calls - recent.calls) / dPages).toFixed(1)} anrop/sida, ${dbStats.retries} omförsök)`;
+  timing.mark = { at: now, pages: timing.pages, calls: dbStats.calls, dbMs: dbStats.ms };
+  return note;
 }
 
 async function beginSweep(db: Db, blocket: BlocketClient): Promise<SweepRow | null> {

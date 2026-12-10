@@ -86,7 +86,7 @@ app.get("/api/me", async () => ({ ok: true }));
 
 app.get("/api/deals", async (request) => {
   const q = request.query as Record<string, string | undefined>;
-  const view: DealView = q.view === "unvalued" || q.view === "all" ? q.view : "fynd";
+  const view: DealView = q.view === "unvalued" || q.view === "all" || q.view === "osakra" ? q.view : "fynd";
   const sort: SortKey =
     q.sort === "profit" || q.sort === "margin" || q.sort === "price" || q.sort === "risk" ? q.sort : "newest";
   return listDeals(db, {

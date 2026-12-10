@@ -17,7 +17,10 @@ import { backtestSummary } from "../server/catalog.js";
 import { getSettings, kvGet, saveSettings, type Db } from "../server/kv.js";
 import { parseLookup } from "../server/lookup.js";
 import { hostedStatus } from "../server/hosted-status.js";
-import { Sql } from "../server/sql-client.js";
+import { runWatchdog } from "./watchdog.js";
+import { Sql, retryPolicy } from "../server/sql-client.js";
+
+retryPolicy.delaysMs = [300, 900, 2000];
 
 type AssetFetcher = { fetch(input: RequestInfo, init?: RequestInit): Promise<Response> };
 
@@ -27,6 +30,8 @@ export interface Env {
   TURSO_AUTH_TOKEN: string;
   CARDEAL_PASSWORD: string;
   PUBLIC_URL?: string;
+  GH_TOKEN?: string;
+  GITHUB_REPO?: string;
 }
 
 let database: Db | undefined;
@@ -44,6 +49,14 @@ export default {
     if (url.pathname === "/health") return json({ ok: true });
     if (url.pathname.startsWith("/api/")) return api(request, env, url);
     return env.ASSETS.fetch(request);
+  },
+  async scheduled(_event: unknown, env: Env): Promise<void> {
+    try {
+      const store = db(env);
+      console.log(await runWatchdog(env, (key) => kvGet(store, key)));
+    } catch (error) {
+      console.log(`vakthund: fel ${String((error as Error)?.message ?? error).slice(0, 200)}`);
+    }
   },
 };
 
@@ -71,7 +84,7 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     const view = url.searchParams.get("view");
     const sort = url.searchParams.get("sort");
     return json(await listDeals(store, {
-      view: view === "unvalued" || view === "all" ? view : "fynd",
+      view: view === "unvalued" || view === "all" || view === "osakra" ? view : "fynd",
       sort: sort === "profit" || sort === "margin" || sort === "price" || sort === "risk" ? sort : "newest",
       page: Math.max(1, Number(url.searchParams.get("page") ?? 1)),
       pageSize: 20,

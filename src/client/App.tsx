@@ -212,12 +212,15 @@ function List({ view, threshold, onView, onOpen }: { view: DealView; threshold: 
     <section>
       <div className="segments">
         <button className={view === "fynd" ? "active" : ""} onClick={() => { onView("fynd"); setPage(1); }}>Fynd</button>
+        <button className={view === "osakra" ? "active" : ""} onClick={() => { onView("osakra"); setPage(1); }}>Osäkra</button>
         <button className={view === "unvalued" ? "active" : ""} onClick={() => { onView("unvalued"); setPage(1); }}>Ej värderade</button>
         <button className={view === "all" ? "active" : ""} onClick={() => { onView("all"); setPage(1); }}>Alla</button>
       </div>
       <p className="note">
         {view === "fynd"
-          ? `Nya bilar med minst ${kr(threshold)} i vinst. Tröskeln ändras under Inställningar och döljer inget i Ej värderade eller Alla.`
+          ? `Säkra fynd: minst ${kr(threshold)} i vinst och hög säkerhet i värderingen. Tröskeln ändras under Inställningar. Inget döljs, de osäkra ligger under Osäkra.`
+          : view === "osakra"
+            ? `Bilar som verkar ge minst ${kr(threshold)} men där värderingen inte är tillräckligt säker (leasing, fel, få jämförelser eller gammal värdering). Titta själv innan du litar på dem.`
           : view === "unvalued"
             ? "Bilar som inte fått ett pris, med orsaken kvar. Ingen tas bort i tysthet."
             : "Alla begagnade annonser som ligger i lagret just nu."}
