@@ -105,12 +105,20 @@ export async function valueListings(db: Db, ids: string[], now = Date.now()): Pr
  * väntande bilar i de modellerna, och modeller som tidigare var "för få jämförbara" prövas igen.
  * Allt sker modellvis med få anrop, inte bil för bil.
  */
-export async function valueSlice(db: Db, sweepId: number, sliceKey: string, now = Date.now()): Promise<number> {
-  const models = await db.all<{ make_key: string; model_key: string }>(
-    "SELECT DISTINCT make_key, model_key FROM listings WHERE last_sweep_id = ? AND slice_key = ? AND make_key IS NOT NULL AND model_key IS NOT NULL",
-    sweepId,
-    sliceKey,
-  );
+export async function valueSlice(
+  db: Db,
+  sweepId: number,
+  sliceKey: string,
+  knownModels?: Array<{ make_key: string; model_key: string }>,
+  now = Date.now(),
+): Promise<number> {
+  const models =
+    knownModels ??
+    (await db.all<{ make_key: string; model_key: string }>(
+      "SELECT DISTINCT make_key, model_key FROM listings WHERE last_sweep_id = ? AND slice_key = ? AND make_key IS NOT NULL AND model_key IS NOT NULL",
+      sweepId,
+      sliceKey,
+    ));
   if (!models.length) return 0;
   const clause = models.map(() => "(make_key = ? AND model_key = ?)").join(" OR ");
   const args = models.flatMap((model) => [model.make_key, model.model_key]);

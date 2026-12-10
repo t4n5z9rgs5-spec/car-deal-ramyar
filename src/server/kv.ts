@@ -16,8 +16,19 @@ export async function kvSet(db: Db, key: string, value: string) {
   );
 }
 
+const settingsCache = new WeakMap<object, { at: number; raw: string | null }>();
+const SETTINGS_TTL_MS = 30_000;
+
+/** Inställningarna ändras sällan. Mitt i ett svep räcker det att läsa dem var 30:e sekund. */
 export async function getSettings(db: Db): Promise<Settings> {
-  const raw = await kvGet(db, "settings");
+  const cached = settingsCache.get(db);
+  let raw: string | null;
+  if (cached && Date.now() - cached.at < SETTINGS_TTL_MS) {
+    raw = cached.raw;
+  } else {
+    raw = await kvGet(db, "settings");
+    settingsCache.set(db, { at: Date.now(), raw });
+  }
   if (!raw) return structuredClone(DEFAULT_SETTINGS);
   try {
     return { ...structuredClone(DEFAULT_SETTINGS), ...JSON.parse(raw) };
@@ -27,5 +38,6 @@ export async function getSettings(db: Db): Promise<Settings> {
 }
 
 export async function saveSettings(db: Db, settings: Settings) {
+  settingsCache.delete(db);
   await kvSet(db, "settings", JSON.stringify(settings));
 }

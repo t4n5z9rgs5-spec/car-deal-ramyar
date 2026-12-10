@@ -364,6 +364,9 @@ let live: SweepRow | null = null;
 let unsavedSteps = 0;
 const SAVE_EVERY_STEPS = 8;
 let prefetched: { key: string; promise: Promise<SearchPage> } | null = null;
+/** Vad den pågående skivan hittills läst, så att slutkontrollen inte behöver en fråga till databasen. */
+let sliceSeen: { key: string; ids: Set<string>; models: Map<string, { make_key: string; model_key: string }>; complete: boolean } | null = null;
+const timing = { blocketMs: 0, startedAt: Date.now(), pages: 0 };
 
 function markStep(sweep: SweepRow): Statement[] {
   unsavedSteps += 1;
@@ -383,6 +386,7 @@ function prefetchPage(blocket: BlocketClient, sweepId: number, slice: Slice, pag
 export function resetSweepMemory() {
   live = null;
   prefetched = null;
+  sliceSeen = null;
   unsavedSteps = 0;
   nextPollAt = 0;
   lastHousekeepAt = 0;
@@ -416,10 +420,13 @@ async function stepSweep(db: Db, blocket: BlocketClient) {
     const wanted = `${sweep.id}|${slice.key}|${pageNo}`;
     const early = prefetched;
     prefetched = null;
+    const askedAt = Date.now();
     page =
       early && early.key === wanted
         ? await early.promise
         : await blocket.search({ ...slice.params, page: String(pageNo) });
+    timing.blocketMs += Date.now() - askedAt;
+    timing.pages += 1;
   } catch (error) {
     if (error instanceof BlocketBlocked) throw error;
     slice.retries = (slice.retries ?? 0) + 1;
@@ -454,6 +461,16 @@ async function stepSweep(db: Db, blocket: BlocketClient) {
     pageNo >= page.pagingLast ||
     pageNo >= 50;
   if (!done) prefetchPage(blocket, sweep.id, slice, pageNo + 1);
+  else if (cursor.index + 1 < cursor.slices.length) prefetchPage(blocket, sweep.id, cursor.slices[cursor.index + 1], 1);
+  if (pageNo === 1 || !sliceSeen || sliceSeen.key !== slice.key) {
+    sliceSeen = { key: slice.key, ids: new Set(), models: new Map(), complete: pageNo === 1 };
+  }
+  if (page.pagingCurrent === pageNo) {
+    for (const doc of page.docs) {
+      sliceSeen.ids.add(doc.id);
+      if (doc.makeKey && doc.modelKey) sliceSeen.models.set(`${doc.makeKey}|${doc.modelKey}`, { make_key: doc.makeKey, model_key: doc.modelKey });
+    }
+  }
   const planned =
     page.pagingCurrent === pageNo
       ? (
@@ -470,12 +487,19 @@ async function stepSweep(db: Db, blocket: BlocketClient) {
     // Sidans skrivningar och (ibland) pekaren går i ett enda anrop till databasen.
     await db.batch([...planned, ...markStep(sweep)]);
     if (sweep.pages % 25 === 0) {
-      console.log(`svep sidor=${sweep.pages} skiva=${cursor.index + 1}/${cursor.slices.length} ${slice.label}`);
+      console.log(`svep sidor=${sweep.pages} skiva=${cursor.index + 1}/${cursor.slices.length} ${slice.label} ${progressNote()}`);
     }
     return;
   }
-  await db.batch(planned);
-  const fetched = (await db.get<{ n: number }>("SELECT COUNT(*) AS n FROM listings WHERE last_sweep_id = ? AND slice_key = ?", sweep.id, slice.key))?.n ?? 0;
+  let fetched: number;
+  if (sliceSeen && sliceSeen.key === slice.key && sliceSeen.complete) {
+    fetched = sliceSeen.ids.size;
+    await db.batch(planned);
+  } else {
+    await db.batch(planned);
+    fetched = (await db.get<{ n: number }>("SELECT COUNT(*) AS n FROM listings WHERE last_sweep_id = ? AND slice_key = ?", sweep.id, slice.key))?.n ?? 0;
+  }
+  const models = sliceSeen && sliceSeen.key === slice.key && sliceSeen.complete ? [...sliceSeen.models.values()] : undefined;
   if (sliceMismatch(slice.reported, fetched) && (slice.retries ?? 0) < 1 && !slice.force) {
     slice.retries = 1;
     cursor.page = 1;
@@ -491,14 +515,21 @@ async function stepSweep(db: Db, blocket: BlocketClient) {
   } else {
     await db.run("UPDATE gaps SET resolved_at = ? WHERE slice_key = ? AND resolved_at IS NULL", Date.now(), slice.key);
     // Skivan är komplett i databasen, så nu går det att värdera dess modeller på riktigt.
-    await valueSlice(db, sweep.id, slice.key);
+    await valueSlice(db, sweep.id, slice.key, models);
     cursor.index += 1;
     cursor.page = 1;
     await db.batch(markStep(sweep));
   }
   if (sweep.pages % 25 === 0) {
-    console.log(`svep sidor=${sweep.pages} skiva=${cursor.index}/${cursor.slices.length}`);
+    console.log(`svep sidor=${sweep.pages} skiva=${cursor.index}/${cursor.slices.length} ${progressNote()}`);
   }
+}
+
+function progressNote(): string {
+  const elapsed = Math.max(1, Date.now() - timing.startedAt);
+  const perMinute = (timing.pages / elapsed) * 60_000;
+  const wait = timing.pages ? Math.round(timing.blocketMs / timing.pages) : 0;
+  return `(${perMinute.toFixed(1)} sidor/min, Blocket väntan ${wait} ms/sida)`;
 }
 
 async function beginSweep(db: Db, blocket: BlocketClient): Promise<SweepRow | null> {
