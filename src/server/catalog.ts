@@ -554,6 +554,8 @@ export async function notifyReady(db: Db, now = Date.now()): Promise<Array<Recor
        AND unvalued_reason IS NULL AND net_profit >= ? AND COALESCE(confidence, 0) >= ?
        AND (market_version IS NOT NULL OR NOT EXISTS (SELECT 1 FROM kv WHERE key = 'market_meta'))
        AND price <= COALESCE(market_lo, p25, price)
+       AND COALESCE(market_flags, '') NOT LIKE '%leasing eller övertagande%' AND COALESCE(market_flags, '') NOT LIKE '%fel eller skada%'
+       AND COALESCE(market_flags, '') NOT LIKE '%köpes eller byte%' AND COALESCE(market_flags, '') NOT LIKE '%utan moms%'
        AND first_seen_at >= ?
        AND (published_at IS NULL OR published_at >= ?)
      ORDER BY published_at DESC LIMIT 20`,

@@ -235,3 +235,15 @@ test("facetter räknar märken, modeller och bränslen", async () => {
   // andra anropet kommer från cachen
   assert.equal((await getFacets(db)).at, facets.at);
 });
+
+test("notiser skickas inte för leasing eller annonser med fel och skada, även när säkerheten är hög", async () => {
+  const { notifyReady } = await import("../src/server/catalog.js");
+  const { kvSet } = await import("../src/server/kv.js");
+  const db = await seed();
+  await kvSet(db, "notify_after", String(Date.now() - 3_600_000));
+  await db.run("UPDATE listings SET first_seen_at = ?, published_at = ?, notified_at = NULL, confidence = 90, net_profit = 30000, price = 100000, market_lo = 150000", Date.now(), Date.now());
+  const all = (await notifyReady(db)).map((row: any) => row.id);
+  assert.ok(all.includes("a"));
+  assert.ok(!all.includes("h"), "leasing");
+  assert.ok(!all.includes("i"), "fel eller skada");
+});
