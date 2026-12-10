@@ -47,6 +47,10 @@ export type DealFilter = {
   sureOnly: boolean;
   hideLeasing: boolean;
   hideDefect: boolean;
+  /** Bara bilar som kommit in efter den här tiden (ms), "Nytt sedan sist". */
+  since: number | null;
+  /** Bara bilar vars pris har sänkts. */
+  dropped: boolean;
 };
 
 export const DEFAULT_FILTER: DealFilter = {
@@ -71,6 +75,8 @@ export const DEFAULT_FILTER: DealFilter = {
   sureOnly: false,
   hideLeasing: false,
   hideDefect: false,
+  since: null,
+  dropped: false,
 };
 
 export const MAX_LIST_ITEMS = 40;
@@ -124,6 +130,8 @@ export function parseFilter(params: URLSearchParams): DealFilter {
     sureOnly: flag("sure"),
     hideLeasing: flag("noLeasing"),
     hideDefect: flag("noDefect"),
+    since: cleanNumber(params.get("since"), 0, 10_000_000_000_000),
+    dropped: flag("dropped"),
   };
   return filter;
 }
@@ -150,13 +158,15 @@ export function filterToParams(filter: DealFilter): URLSearchParams {
   if (filter.sureOnly) params.set("sure", "1");
   if (filter.hideLeasing) params.set("noLeasing", "1");
   if (filter.hideDefect) params.set("noDefect", "1");
+  if (filter.since != null) params.set("since", String(filter.since));
+  if (filter.dropped) params.set("dropped", "1");
   return params;
 }
 
 /** Namnen på de filterparametrar som finns, så att adressen kan kännas igen. */
 export const FILTER_PARAM_NAMES = [
   "view", "sort", "q", "minProfit", "mileMin", "mileMax", "yearMin", "yearMax", "priceMin", "priceMax",
-  "make", "model", "fuel", "gearbox", "drive", "loc", "seller", "minConf", "sure", "noLeasing", "noDefect",
+  "make", "model", "fuel", "gearbox", "drive", "loc", "seller", "minConf", "sure", "noLeasing", "noDefect", "since", "dropped",
 ];
 
 export function hasFilterParams(params: URLSearchParams): boolean {
@@ -209,6 +219,8 @@ export function activeChips(filter: DealFilter, names: { makes?: Record<string, 
   if (filter.sureOnly) add("sure", "Bara säkra fynd", (f) => ({ ...f, sureOnly: false }));
   if (filter.hideLeasing) add("noLeasing", "Utan leasing", (f) => ({ ...f, hideLeasing: false }));
   if (filter.hideDefect) add("noDefect", "Utan fel/skada", (f) => ({ ...f, hideDefect: false }));
+  if (filter.since != null) add("since", "Nya sedan sist", (f) => ({ ...f, since: null }));
+  if (filter.dropped) add("dropped", "Sänkt pris", (f) => ({ ...f, dropped: false }));
   return chips;
 }
 

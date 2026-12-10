@@ -58,6 +58,9 @@ export type DealCard = {
   marketConfidence: number | null;
   marketLevel: string | null;
   marketFlags: string[];
+  /** Första priset vi såg och hur många gånger det har sänkts. */
+  firstPrice?: number | null;
+  priceDrops?: number;
   /** Sätts av API:t. Saknas på kort som kommer från äldre vägar. */
   isFavorite?: boolean;
   favorite?: FavoriteInfo | null;

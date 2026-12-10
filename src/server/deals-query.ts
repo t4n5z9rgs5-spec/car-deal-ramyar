@@ -93,6 +93,8 @@ export function buildDealQuery(filter: DealFilter, ctx: QueryContext): BuiltQuer
   }
   if (filter.hideLeasing) add("COALESCE(market_flags, '') NOT LIKE '%leasing eller övertagande%'");
   if (filter.hideDefect) add("COALESCE(market_flags, '') NOT LIKE '%fel eller skada%'");
+  if (filter.since != null) add("first_seen_at > ?", filter.since);
+  if (filter.dropped) add("price_drops > 0");
 
   // Sorteringar på pris, miltal och årsmodell hoppar över rader utan värde. Annars skulle
   // annonser utan miltal hamna överst bland "lägst miltal".
@@ -151,6 +153,7 @@ export const CARD_COLUMNS = [
   "comp_count", "p25", "p75", "blocket_value", "carinfo_private", "carinfo_company", "spread_pct",
   "expected_sale", "needs_value", "unvalued_reason", "tax_override", "suspicious", "market_value",
   "market_lo", "market_hi", "market_dealer", "market_conf", "market_level", "market_flags",
+  "first_price", "price_drops",
 ].join(", ");
 
 export type DealPage = {

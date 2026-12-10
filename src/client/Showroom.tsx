@@ -1,14 +1,16 @@
-import { ContactShadows, Environment, useGLTF } from "@react-three/drei";
+import { ContactShadows, Environment, Lightformer, useGLTF } from "@react-three/drei";
 import { Canvas, useFrame } from "@react-three/fiber";
 import { Suspense, useEffect, useMemo, useRef, type MutableRefObject } from "react";
 import { Box3, Color, Vector3, type Group, type Mesh, type MeshStandardMaterial } from "three";
 
 export type ShowMotion = { yaw: number; tilt: number; spin: boolean };
 
-useGLTF.preload("/models/toycar.glb");
+/** Förenklad modell: 38k trianglar och webp-texturer, 0,5 MB i stället för 5,4 MB. */
+const MODEL = "/models/toycar-lite.glb";
+useGLTF.preload(MODEL);
 
-function Car({ color, motion }: { color: string; motion: MutableRefObject<ShowMotion> }) {
-  const gltf = useGLTF("/models/toycar.glb");
+function Car({ color, motion, onReady }: { color: string; motion: MutableRefObject<ShowMotion>; onReady?: () => void }) {
+  const gltf = useGLTF(MODEL);
   const scene = useMemo(() => gltf.scene.clone(true), [gltf.scene]);
   const group = useRef<Group>(null);
   const spin = useRef(0.6);
@@ -32,6 +34,9 @@ function Car({ color, motion }: { color: string; motion: MutableRefObject<ShowMo
       copy.color = new Color(color);
     });
   }, [scene, color]);
+  useEffect(() => {
+    onReady?.();
+  }, [onReady]);
 
   useFrame((_, delta) => {
     if (!group.current) return;
@@ -43,27 +48,24 @@ function Car({ color, motion }: { color: string; motion: MutableRefObject<ShowMo
   return <primitive ref={group} object={scene} />;
 }
 
-export function Showroom({ color, motion }: { color: string; motion: MutableRefObject<ShowMotion> }) {
+export function Showroom({ color, motion, onReady }: { color: string; motion: MutableRefObject<ShowMotion>; onReady?: () => void }) {
   return (
-    <Canvas camera={{ position: [3.4, 1.25, 4.4], fov: 32 }} dpr={[1, 1.6]} gl={{ antialias: true }}>
+    <Canvas camera={{ position: [3.4, 1.25, 4.4], fov: 32 }} dpr={[1, 1.5]} gl={{ antialias: true, powerPreference: "low-power" }}>
       <color attach="background" args={["#f5f5f5"]} />
       <ambientLight intensity={0.35} />
       <directionalLight position={[4, 6, 3]} intensity={1.4} />
       <Suspense fallback={null}>
-        <Environment preset="studio" />
-        <Car color={color} motion={motion} />
-        <ContactShadows position={[0, -0.72, 0]} opacity={0.38} scale={8} blur={2.6} far={3} />
+        {/* Studioljus byggt lokalt: ingen HDR-fil hämtas från nätet. */}
+        <Environment resolution={64}>
+          <Lightformer intensity={2.2} position={[0, 4, 0]} rotation-x={Math.PI / 2} scale={[8, 8, 1]} />
+          <Lightformer intensity={1.2} position={[-5, 1, -1]} rotation-y={Math.PI / 2} scale={[10, 3, 1]} />
+          <Lightformer intensity={1.2} position={[5, 1, 1]} rotation-y={-Math.PI / 2} scale={[10, 3, 1]} />
+          <Lightformer intensity={0.6} position={[0, 1, 6]} scale={[10, 2, 1]} />
+        </Environment>
+        <Car color={color} motion={motion} onReady={onReady} />
+        <ContactShadows position={[0, -0.72, 0]} opacity={0.38} scale={8} blur={2.6} far={3} resolution={256} frames={1} />
       </Suspense>
     </Canvas>
   );
 }
 
-export function canShow3d(): boolean {
-  if (typeof window === "undefined") return false;
-  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return false;
-  const connection = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
-  if (connection?.saveData) return false;
-  const memory = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
-  if (memory != null && memory > 0 && memory < 4) return false;
-  return true;
-}

@@ -3,18 +3,14 @@ import { useScroll } from "framer-motion";
 const Showroom = lazy(() => import("./Showroom").then((mod) => ({ default: mod.Showroom })));
 
 type ShowMotion = { yaw: number; tilt: number; spin: boolean };
+import { canShow3d } from "./device";
 
-function canShow3d(): boolean {
-  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return false;
-  const connection = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
-  if (connection?.saveData) return false;
-  const memory = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
-  return !(memory != null && memory > 0 && memory < 4);
-}
 import type { Costs, DealCard, Settings, TaxModel } from "../shared/types";
 import { DEFAULT_SETTINGS } from "../shared/types";
 import { ago, api, AuthError, confidenceLabel, kr, num, setFavorite, type DealDetail, type MarketInfo } from "./api";
 import { DealsList, FavoritesView, Heart, sureDeal } from "./Deals";
+import { Negotiation, PriceHistory, WhyDeal } from "./Insights";
+import { specLine } from "../shared/spec";
 
 type Route =
   | { name: "hem" }
@@ -38,7 +34,18 @@ type Status = {
   threshold: number;
   blocketBlocked: boolean;
   everCompletedSweep: boolean;
+  model?: { mdape: number | null; coverage: number | null; n: number; trainedAt: number | null } | null;
 };
+
+/** Flikarna, med ikon. "Status" i stället för "Täckning": det är där avläsning och modell syns. */
+const NAV: Array<[Route["name"], string, string]> = [
+  ["hem", "Hem", "M3 11.5 12 4l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"],
+  ["list", "Fynd", "M3 17l6-6 4 4 8-8M15 7h6v6"],
+  ["favorites", "Favoriter", "M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z"],
+  ["search", "Sök", "M11 4a7 7 0 1 1 0 14 7 7 0 0 1 0-14zm9 16-4.2-4.2"],
+  ["status", "Status", "M4 20V10M10 20V4M16 20v-7M22 20H2"],
+  ["settings", "Inställningar", "M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM19.4 13a7.6 7.6 0 0 0 0-2l2-1.6-2-3.4-2.4 1a7.4 7.4 0 0 0-1.7-1L15 3.5h-4l-.4 2.5a7.4 7.4 0 0 0-1.7 1l-2.4-1-2 3.4 2 1.6a7.6 7.6 0 0 0 0 2l-2 1.6 2 3.4 2.4-1a7.4 7.4 0 0 0 1.7 1l.4 2.5h4l.4-2.5a7.4 7.4 0 0 0 1.7-1l2.4 1 2-3.4z"],
+];
 
 const emptyCosts: Costs = { rekond: 0, reparationer: 0, transport: 0, garanti: 0, forsaljning: 0, ovrigt: 0 };
 
@@ -117,18 +124,18 @@ export function App() {
           </div>
         ) : null}
         {route.name === "favorites" ? <FavoritesView onOpen={(id) => setRoute({ name: "detail", id, from: "favorites" })} /> : null}
-        {route.name === "detail" ? <Detail key={route.id} id={route.id} onBack={() => setRoute({ name: route.from ?? "list" } as Route)} /> : null}
+        {route.name === "detail" ? <Detail key={route.id} id={route.id} threshold={status?.threshold ?? DEFAULT_SETTINGS.profitThreshold} onBack={() => setRoute({ name: route.from ?? "list" } as Route)} /> : null}
         {route.name === "search" ? <Search onOpen={(id) => setRoute({ name: "detail", id })} /> : null}
         {route.name === "status" && status ? <StatusView status={status} /> : null}
         {route.name === "settings" ? <SettingsView onChanged={() => api<Status>("/api/status").then(setStatus)} /> : null}
       </main>
       <nav className="nav">
-        <button className={route.name === "hem" ? "active" : ""} onClick={() => setRoute({ name: "hem" })}>Hem</button>
-        <button className={route.name === "list" ? "active" : ""} onClick={() => setRoute({ name: "list" })}>Fynd</button>
-        <button className={route.name === "favorites" ? "active" : ""} onClick={() => setRoute({ name: "favorites" })}>Favoriter</button>
-        <button className={route.name === "search" ? "active" : ""} onClick={() => setRoute({ name: "search" })}>Sök</button>
-        <button className={route.name === "status" ? "active" : ""} onClick={() => setRoute({ name: "status" })}>Täckning</button>
-        <button className={route.name === "settings" ? "active" : ""} onClick={() => setRoute({ name: "settings" })}>Inställningar</button>
+        {NAV.map(([name, label, icon]) => (
+          <button key={name} className={route.name === name || (name === "list" && route.name === "detail") ? "active" : ""} onClick={() => setRoute({ name } as Route)} aria-label={label}>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d={icon} /></svg>
+            <span>{label}</span>
+          </button>
+        ))}
       </nav>
     </div>
   );
@@ -140,7 +147,19 @@ function Home({ onList, status }: { onList: () => void; status: Status | null })
   const { scrollYProgress } = useScroll({ container: stage });
   const [color, setColor] = useState("#d01212");
   const [show3d, setShow3d] = useState(false);
-  useEffect(() => setShow3d(canShow3d()), []);
+  const [ready3d, setReady3d] = useState(false);
+  const onReady = useCallback(() => setReady3d(true), []);
+  // Affischbilden syns direkt. 3D laddas först när webbläsaren är ledig, och bara på enheter som orkar.
+  useEffect(() => {
+    if (!canShow3d()) return;
+    const idle = (window as Window & { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number }).requestIdleCallback;
+    if (idle) {
+      const handle = idle(() => setShow3d(true), { timeout: 1500 });
+      return () => (window as Window & { cancelIdleCallback?: (h: number) => void }).cancelIdleCallback?.(handle);
+    }
+    const timer = window.setTimeout(() => setShow3d(true), 700);
+    return () => window.clearTimeout(timer);
+  }, []);
   useEffect(() => scrollYProgress.on("change", (value) => {
     motion.current.yaw = value * 1.35;
     motion.current.spin = value < 0.08;
@@ -152,13 +171,14 @@ function Home({ onList, status }: { onList: () => void; status: Status | null })
           const box = event.currentTarget.getBoundingClientRect();
           motion.current.tilt = (event.clientX - box.left) / box.width - 0.5;
         }}>
+          <img className={`poster-img${ready3d ? " hidden" : ""}`} src="/models/toycar-poster.webp" alt="" decoding="async" fetchPriority="high" />
           {show3d ? (
-            <Suspense fallback={<div className="poster"><span>CD</span></div>}>
-              <Showroom color={color} motion={motion} />
-            </Suspense>
-          ) : (
-            <div className="poster"><span>CD</span></div>
-          )}
+            <div className={`stage3d${ready3d ? " ready" : ""}`}>
+              <Suspense fallback={null}>
+                <Showroom color={color} motion={motion} onReady={onReady} />
+              </Suspense>
+            </div>
+          ) : null}
         </div>
         <div className="hero-copy">
           <p className="eyebrow">Showroom</p>
@@ -209,7 +229,7 @@ function Login({ onOk }: { onOk: () => void }) {
   );
 }
 
-function Detail({ id, onBack }: { id: string; onBack: () => void }) {
+function Detail({ id, onBack, threshold }: { id: string; onBack: () => void; threshold: number }) {
   const [data, setData] = useState<DealDetail | null>(null);
   const [costs, setCosts] = useState<Costs>(emptyCosts);
   const [tax, setTax] = useState<TaxModel | "">("");
@@ -256,9 +276,7 @@ function Detail({ id, onBack }: { id: string; onBack: () => void }) {
       <div className="pad">
         <p className="eyebrow">{ago(deal.publishedAt)} · {deal.segment ?? "Okänd säljare"}</p>
         <h1>{deal.heading}</h1>
-        <p className="meta">
-          {[deal.year, deal.spec, deal.fuel, deal.transmission, deal.mileageMil != null ? `${num(deal.mileageMil)} mil` : null, deal.location, deal.regno].filter(Boolean).join(" · ")}
-        </p>
+        <p className="meta">{specLine(deal, { long: true, num })}</p>
         {deal.priceExVat != null ? <p className="note">Annonsen har ett pris exkl. moms ({kr(deal.priceExVat)}). Standard är ändå ingen moms, eftersom köp och försäljning sker privat. Byt modell nedan om den här bilen ska räknas med avdrag.</p> : null}
         <div className="money">
           <div>
@@ -272,6 +290,9 @@ function Detail({ id, onBack }: { id: string; onBack: () => void }) {
         </div>
         {deal.unvaluedReason ? <p className="reason">{deal.unvaluedReason}</p> : null}
         {data.comps?.market ? <Valuation deal={deal} market={data.comps.market} /> : null}
+        {!deal.unvaluedReason ? <WhyDeal data={data} /> : null}
+        <Negotiation deal={deal} threshold={threshold} value={deal.expectedSale ?? deal.marketValue} />
+        <PriceHistory deal={deal} history={data.history ?? []} />
         <div className="sources">
           {deal.marketValue != null ? <div className="source"><span>Marknadsmodell, privat</span><b>{kr(deal.marketValue)}</b></div> : null}
           <div className="source"><span>{deal.marketValue != null ? "Gamla Blocket-jämförelsen" : "Blocket, justerat"}</span><b>{kr(deal.blocketValue)}</b></div>
@@ -447,7 +468,7 @@ function StatusView({ status }: { status: Status }) {
         <div className="stat"><span>Senaste lyckade avläsning</span><b>{ago(status.runtime.lastPollOkAt)}</b></div>
         <div className="stat"><span>Nya den gången</span><b>{num(status.runtime.lastPollNew)}</b></div>
         <div className="stat"><span>Överlapp med förra</span><b>{status.runtime.lastPollOverlap ? "Ja" : "Inte ännu"}</b></div>
-        <div className="stat"><span>Blocket-anrop</span><b>{num(status.runtime.requests)}</b></div>
+        <div className="stat"><span>Värderingsfel, median</span><b>{status.model?.mdape != null ? `${num(status.model.mdape, 1)} %` : "–"}</b></div>
       </div>
       <p className="note">Just nu: {status.runtime.phase}.{status.blocketBlocked ? " Blocket har sagt nej, och vi väntar." : ""}</p>
       {status.sweep.running ? (
@@ -455,6 +476,12 @@ function StatusView({ status }: { status: Status }) {
       ) : (
         <p className="note">{status.everCompletedSweep ? "Senaste fulla svepet är klart." : "Ett fullt svep har inte avslutats ännu. Täckningen stiger medan det går."}</p>
       )}
+      {status.model ? (
+        <p className="note">
+          Värderingsmodellen tränades {ago(status.model.trainedAt)} på {num(status.model.n)} annonser. Testad på bilar den inte sett:
+          mittfelet {status.model.mdape != null ? `${num(status.model.mdape, 1)} %` : "–"}, och {status.model.coverage != null ? `${num(status.model.coverage, 0)} %` : "–"} av bilarna hamnade inom det troliga spannet (mål 80 %).
+        </p>
+      ) : null}
       <h3>Fördröjning</h3>
       <p className="note">
         Nya annonser läses ungefär varje minut, och läsningen fortsätter tills den når annonser som redan finns.

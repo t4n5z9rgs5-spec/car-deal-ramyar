@@ -437,3 +437,48 @@ input[type="checkbox"] { width: auto; min-height: 24px; }
 .nav { justify-content: space-between; gap: 0; padding: 0 6px calc(8px + env(safe-area-inset-bottom)); border-top: 1px solid var(--line); }
 .nav button { flex: 1 1 auto; padding: 0 4px; letter-spacing: 0.04em; font-size: 11px; white-space: nowrap; }
 @media (min-width: 960px) { .nav { justify-content: center; gap: 8px; } .nav button { flex: 0 0 auto; padding: 0 16px; font-size: 12px; } }
+
+/* Hem: affischbild direkt, 3D tonar in när modellen är laddad. */
+.poster-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; object-position: center 38%; transition: opacity 0.5s ease; }
+.poster-img.hidden { opacity: 0; }
+.stage3d { position: absolute; inset: 0; opacity: 0; transition: opacity 0.6s ease; }
+.stage3d.ready { opacity: 1; }
+
+/* v2: flikar med ikon och etikett, aktiv flik som neonpunkt i stället för svart block. */
+.nav { gap: 0; padding: 4px 4px calc(6px + env(safe-area-inset-bottom)); background: rgba(245, 245, 245, 0.92); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
+.nav button { flex: 1 1 0; display: grid; justify-items: center; gap: 3px; min-height: 52px; padding: 6px 2px 4px; font-size: 10px; letter-spacing: 0.02em; text-transform: none; font-weight: 600; color: var(--muted); border-radius: 14px; }
+.nav button svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.nav button.active { background: transparent; color: var(--ink); }
+.nav button.active svg { stroke-width: 2.3; filter: drop-shadow(0 0 0 var(--neon)); }
+.nav button.active span { position: relative; }
+.nav button.active span::after { content: ""; position: absolute; left: 50%; bottom: -5px; width: 5px; height: 5px; margin-left: -2.5px; border-radius: 50%; background: var(--ink); box-shadow: 0 0 0 2px var(--neon); }
+@media (min-width: 960px) { .nav button { flex: 0 0 96px; font-size: 11px; } }
+
+/* Vinstsiffran i detaljvyn får inte radbrytas mellan siffror och "kr". */
+.money .hero-num { font-size: clamp(26px, 8.4vw, 42px); white-space: nowrap; line-height: 1.05; }
+.money > div { min-width: 0; }
+
+/* Etiketter på korten: ny sedan sist, sänkt pris, länge ute. */
+.tags { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 2px; }
+.tag { font-size: 11px; font-weight: 700; letter-spacing: 0.02em; padding: 3px 8px; border-radius: 999px; background: var(--bg-2); color: var(--ink); }
+.tag.new { background: var(--ink); color: var(--neon); }
+.tag.drop { background: #e7f7d4; color: #1f4d0c; }
+.tag.slow { background: #f1ece2; color: #6b4e14; }
+
+/* Varför-fynd, budtips och prishistorik i detaljvyn. */
+.why, .nego, .history { margin-top: 18px; padding: 16px; border-radius: 20px; background: var(--paper); box-shadow: var(--shadow); }
+.why h3, .nego h3, .history h3 { margin: 0 0 10px; }
+.why ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.why li { display: grid; grid-template-columns: 12px 1fr; gap: 10px; align-items: start; line-height: 1.4; font-size: 15px; }
+.why li i { width: 10px; height: 10px; border-radius: 50%; margin-top: 6px; background: var(--bg-2); }
+.why li.good i { background: var(--neon); box-shadow: 0 0 0 2px var(--ink); }
+.why li.warn i { background: #f0a020; }
+.why li.warn { color: #6b4e14; }
+.nego-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.nego-grid > div { display: grid; gap: 2px; padding: 12px; border-radius: 14px; background: var(--bg); }
+.nego-grid b { font-family: var(--serif); font-size: 22px; letter-spacing: -0.02em; white-space: nowrap; }
+.nego-grid .ok { background: #eefbdc; }
+.nego-grid .stop { background: #fbeae6; }
+.spark { width: 100%; height: auto; color: var(--ink); }
+.spark circle { fill: var(--neon); stroke: var(--ink); stroke-width: 1.5; }
+.history .between { font-size: 12px; margin-top: 6px; }

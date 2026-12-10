@@ -3,6 +3,7 @@ import { cleanThreshold, type Costs, type Settings, type TaxModel } from "../sha
 import { BlocketClient } from "../server/blocket.js";
 import {
   compsFor,
+  priceHistory,
   dealCosts,
   enqueueCarinfo,
   filterOptions,
@@ -126,9 +127,13 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
   if (dealMatch && request.method === "GET") {
     const deal = await getDeal(store, dealMatch[1]);
     if (!deal) return json({ error: "Bilen finns inte" }, 404);
-    const extra = await dealCosts(store, dealMatch[1]);
-    const favorite = await favoriteFor(store, dealMatch[1]);
-    return json({ deal: { ...deal, isFavorite: Boolean(favorite), favorite }, costs: extra?.costs, costsCustom: extra?.custom ?? false, haircutOverride: extra?.haircut ?? null, taxOverride: extra?.tax ?? null, comps: await compsFor(store, dealMatch[1], 80) });
+    const [extra, favorite, comps, history] = await Promise.all([
+      dealCosts(store, dealMatch[1]),
+      favoriteFor(store, dealMatch[1]),
+      compsFor(store, dealMatch[1], 80),
+      priceHistory(store, dealMatch[1]),
+    ]);
+    return json({ deal: { ...deal, isFavorite: Boolean(favorite), favorite }, costs: extra?.costs, costsCustom: extra?.custom ?? false, haircutOverride: extra?.haircut ?? null, taxOverride: extra?.tax ?? null, comps, history });
   }
   if (dealMatch && request.method === "PATCH") {
     if (!(await getDeal(store, dealMatch[1]))) return json({ error: "Bilen finns inte" }, 404);

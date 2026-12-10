@@ -920,7 +920,18 @@ export function toCard(row: Record<string, any>, taxDefault: TaxModel): DealCard
     marketConfidence: row.market_conf ?? null,
     marketLevel: row.market_level ?? null,
     marketFlags: parseFlags(row.market_flags),
+    firstPrice: row.first_price ?? null,
+    priceDrops: Number(row.price_drops ?? 0),
   };
+}
+
+/** Prishistorik för en annons, äldst först. Billig: index på (listing_id, seen_at). */
+export async function priceHistory(db: Db, id: string): Promise<Array<{ price: number; at: number }>> {
+  const rows = await db.all<{ price: number; seen_at: number }>(
+    "SELECT price, seen_at FROM price_history WHERE listing_id = ? ORDER BY seen_at LIMIT 60",
+    id,
+  );
+  return rows.filter((row) => row.price != null).map((row) => ({ price: Number(row.price), at: Number(row.seen_at) }));
 }
 
 function parseFlags(raw: unknown): string[] {

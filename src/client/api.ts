@@ -78,6 +78,8 @@ export type MarketInfo = {
 
 export type DealDetail = {
   deal: DealCard;
+  /** Prishistorik, äldst först. Saknas från äldre server. */
+  history?: Array<{ price: number; at: number }>;
   costs: Costs;
   costsCustom: boolean;
   haircutOverride: number | null;

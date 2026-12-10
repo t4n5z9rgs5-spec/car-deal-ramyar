@@ -806,7 +806,12 @@ export function valueCar(model: MarketModel, target: MarketInput, pool: MarketIn
   // så att riktiga fynd fortfarande ger notis.
   if (useAsk && target.price != null && target.price > 0) {
     const gap = Math.log(value / target.price);
-    if (gap > 0.2 && gap > 3 * sigmaPred) flags.push(OUTLIER_FLAG);
+    if (gap > 0.2 && gap > 3 * sigmaPred) {
+      flags.push(OUTLIER_FLAG);
+      // Handlare prissätter sällan 20 % under marknaden av misstag; det är nästan alltid en annan generation,
+      // en skada eller ett pris utan moms. Privatsäljare kan däremot verkligen sälja för billigt.
+      if (target.segment === "Företag") confidence = Math.min(confidence, 65);
+    }
     if (gap > 0.4 && gap > 4 * sigmaPred) confidence = Math.min(confidence, 65);
   }
   confidence = Math.max(0, Math.min(97, confidence));

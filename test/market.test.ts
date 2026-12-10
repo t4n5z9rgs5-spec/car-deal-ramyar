@@ -140,8 +140,10 @@ test("ett pris långt under alla lika bilar blir osäkert, och ensamma bilar kr�
   const cheap = valueCar(model, { ...pool[0], id: "o", regno: "OUT1", year: 2022, mileageMil: 6000, segment: "Företag", price: Math.round(truth * 0.6) }, pool);
   assert.ok(cheap.flags.includes(OUTLIER_FLAG), cheap.flags.join(","));
   assert.ok(cheap.confidence <= 65);
-  const good = valueCar(model, { ...pool[0], id: "o3", regno: "OUT3", year: 2022, mileageMil: 6000, segment: "Företag", price: Math.round(truth * 0.75) }, pool);
-  assert.ok(good.flags.includes(OUTLIER_FLAG) && good.confidence > 65, `ett riktigt fynd ska behålla säkerheten (${good.confidence})`);
+  const good = valueCar(model, { ...pool[0], id: "o3", regno: "OUT3", year: 2022, mileageMil: 6000, segment: "Privat", price: Math.round(truth * 0.75) }, pool);
+  assert.ok(good.flags.includes(OUTLIER_FLAG) && good.confidence > 65, `ett riktigt privat fynd ska behålla säkerheten (${good.confidence})`);
+  const dealer = valueCar(model, { ...pool[0], id: "o4", regno: "OUT4", year: 2022, mileageMil: 6000, segment: "Företag", price: Math.round(truth * 0.75) }, pool);
+  assert.ok(dealer.confidence <= 65, "en handlare 25 % under marknaden är oftast fel bil eller fel pris");
   // Utan backtestets eget pris (useAsk: false) påverkas inte värdet av annonsens pris.
   const a = valueCar(model, { ...pool[0], id: "o2", regno: "OUT2", year: 2022, mileageMil: 6000, price: 100_000 }, pool, { useAsk: false });
   const b = valueCar(model, { ...pool[0], id: "o2", regno: "OUT2", year: 2022, mileageMil: 6000, price: 300_000 }, pool, { useAsk: false });

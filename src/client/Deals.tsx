@@ -6,6 +6,25 @@ import {
 import type { DealCard } from "../shared/types";
 import { ago, api, AuthError, confidenceLabel, fetchDeals, kr, num, setFavorite } from "./api";
 import { applySaved, FilterSheet, NumberField, useFacets, useSavedFilters } from "./Filters";
+import { daysOnMarket, priceDrop } from "./Insights";
+import { specLine } from "../shared/spec";
+
+/**
+ * Förra besöket: läses en gång per flik-session, så att "Ny sedan sist" står kvar medan du bläddrar,
+ * och nästa besök räknar från nu.
+ */
+export const previousVisit: number | null = (() => {
+  try {
+    const kept = sessionStorage.getItem("cd_prev_visit");
+    if (kept != null) return Number(kept) || null;
+    const last = Number(localStorage.getItem("cd_last_visit") ?? 0) || null;
+    sessionStorage.setItem("cd_prev_visit", String(last ?? 0));
+    localStorage.setItem("cd_last_visit", String(Date.now()));
+    return last;
+  } catch {
+    return null;
+  }
+})();
 
 const STORAGE_KEY = "cd_filter_v1";
 
@@ -62,6 +81,9 @@ export function Card({ deal, onOpen, onHeart }: { deal: DealCard; onOpen: (id: s
   const fresh = Boolean(deal.publishedAt && Date.now() - deal.publishedAt < 30 * 60_000);
   const fav = deal.favorite;
   const bigGain = deal.price != null && deal.price > 0 && deal.netProfit != null && deal.netProfit / deal.price > 0.4;
+  const newSince = !fresh && previousVisit != null && deal.firstSeenAt != null && deal.firstSeenAt > previousVisit;
+  const drop = priceDrop(deal);
+  const days = daysOnMarket(deal);
   return (
     <article className={`card${fresh ? " new" : ""}${fav?.gone ? " gone" : ""}`}>
       <Heart on={Boolean(deal.isFavorite)} onToggle={() => onHeart(deal)} label={deal.heading} />
@@ -84,9 +106,14 @@ export function Card({ deal, onOpen, onHeart }: { deal: DealCard; onOpen: (id: s
           <span>{fresh ? <span className="ny">NY</span> : null} {deal.segment ?? "Okänd säljare"}{deal.location ? ` · ${deal.location}` : ""}</span>
         </div>
         <h2>{deal.heading}</h2>
-        <p className="meta">
-          {[deal.year, deal.spec, deal.fuel, deal.mileageMil != null ? `${num(deal.mileageMil)} mil` : null].filter(Boolean).join(" · ")}
-        </p>
+        <p className="meta">{specLine(deal, { num })}</p>
+        {newSince || drop > 0 || (days != null && days >= 45) ? (
+          <div className="tags">
+            {newSince ? <span className="tag new">Ny sedan sist</span> : null}
+            {drop > 0 ? <span className="tag drop">Sänkt {kr(drop)}</span> : null}
+            {days != null && days >= 45 ? <span className="tag slow">Ute {days} d</span> : null}
+          </div>
+        ) : null}
         <div className="money">
           <div>
             <span className="muted">{fav?.gone ? "Sista pris" : "Annons"}</span>
@@ -234,6 +261,15 @@ export function DealsList({ threshold, onOpen }: { threshold: number; onOpen: (i
         {MILEAGE_QUICK.map((value) => (
           <button key={value} className={`chip${filter.mileMax === value && filter.mileMin == null ? " on" : ""}`} onClick={() => set({ mileMin: null, mileMax: filter.mileMax === value ? null : value })}>Max {num(value)}</button>
         ))}
+      </div>
+
+      <div className="quick">
+        <span className="quick-label">Visa</span>
+        <button className={`chip${filter.since == null && !filter.dropped ? " on" : ""}`} onClick={() => set({ since: null, dropped: false })}>Alla</button>
+        {previousVisit ? (
+          <button className={`chip${filter.since != null ? " on" : ""}`} onClick={() => set({ since: filter.since != null ? null : previousVisit })}>Nya sedan sist</button>
+        ) : null}
+        <button className={`chip${filter.dropped ? " on" : ""}`} onClick={() => set({ dropped: !filter.dropped })}>Sänkt pris</button>
       </div>
 
       <div className="sorts" role="group" aria-label="Sortering">
