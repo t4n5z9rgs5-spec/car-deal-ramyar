@@ -1,5 +1,5 @@
 import { createClient } from "@libsql/client/web";
-import type { Costs, Settings, TaxModel } from "../shared/types.js";
+import { cleanThreshold, type Costs, type Settings, type TaxModel } from "../shared/types.js";
 import { BlocketClient } from "../server/blocket.js";
 import {
   compsFor,
@@ -147,6 +147,7 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     const next: Settings = {
       ...current,
       ...body,
+      profitThreshold: cleanThreshold(body.profitThreshold, current.profitThreshold),
       costs: { ...current.costs, ...(body.costs ?? {}) },
       taxModel: body.taxModel === "vmb" || body.taxModel === "avdrag" || body.taxModel === "ingen" ? body.taxModel : current.taxModel,
     };

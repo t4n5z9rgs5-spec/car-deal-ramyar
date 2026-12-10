@@ -513,6 +513,53 @@ function StatusView({ status }: { status: Status }) {
   );
 }
 
+const THRESHOLD_STEPS = [5_000, 10_000, 15_000, 20_000, 30_000, 50_000];
+
+function ThresholdCard({ onChanged }: { onChanged: () => void }) {
+  const [value, setValue] = useState("10000");
+  const [current, setCurrent] = useState<number | null>(null);
+  const [note, setNote] = useState("");
+  useEffect(() => {
+    api<Settings>("/api/settings")
+      .then((loaded) => {
+        setCurrent(loaded.profitThreshold);
+        setValue(String(loaded.profitThreshold));
+      })
+      .catch(() => undefined);
+  }, []);
+  const parsed = Number(value.replace(/\s/g, ""));
+  const valid = value.trim() !== "" && Number.isFinite(parsed) && parsed >= 0 && parsed <= 1_000_000;
+  const save = async () => {
+    if (!valid) return;
+    const next = await api<Settings>("/api/settings", { method: "PUT", body: JSON.stringify({ profitThreshold: Math.round(parsed) }) });
+    setCurrent(next.profitThreshold);
+    setValue(String(next.profitThreshold));
+    setNote(`Sparat. Fynd och notiser kräver nu minst ${kr(next.profitThreshold)} i vinst. Bilsökningen läser in det inom 15 sekunder.`);
+    onChanged();
+  };
+  return (
+    <div className="threshold-card" id="minsta-vinst">
+      <p className="eyebrow">Fyndgräns</p>
+      <h2>Minsta vinst</h2>
+      <p className="note">Bara bilar med minst så här mycket vinst hamnar under Fynd och ger notis. {current != null ? `Just nu: ${kr(current)}.` : ""}</p>
+      <div className="threshold-input">
+        <input aria-label="Minsta vinst i kronor" inputMode="numeric" value={value} onChange={(event) => { setValue(event.target.value); setNote(""); }} />
+        <span>kr</span>
+      </div>
+      <div className="threshold-chips">
+        {THRESHOLD_STEPS.map((step) => (
+          <button type="button" key={step} className={parsed === step ? "chip on" : "chip"} onClick={() => { setValue(String(step)); setNote(""); }}>
+            {kr(step)}
+          </button>
+        ))}
+      </div>
+      {!valid ? <p className="note">Skriv ett belopp mellan 0 och 1 000 000 kr.</p> : null}
+      {note ? <p className="note ok">{note}</p> : null}
+      <button type="button" className="primary" disabled={!valid} onClick={() => void save()}>Spara gränsen</button>
+    </div>
+  );
+}
+
 function SettingsView({ onChanged }: { onChanged: () => void }) {
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
   const [saved, setSaved] = useState("");
@@ -524,17 +571,17 @@ function SettingsView({ onChanged }: { onChanged: () => void }) {
     <section className="panel pad">
       <p className="eyebrow">Gemensamt</p>
       <h1>Inställningar</h1>
+      <ThresholdCard onChanged={onChanged} />
       <p className="lead">Vinsten är förväntat försäljningspris minus annonspris, minus kostnader och moms. Standard är noll kostnader och ingen moms.</p>
       <form
         onSubmit={async (event) => {
           event.preventDefault();
-          const next = await api<Settings>("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+          const next = await api<Settings>("/api/settings", { method: "PUT", body: JSON.stringify({ ...settings, profitThreshold: undefined }) });
           setSettings(next);
           setSaved("Sparat. Vinsten räknas om.");
           onChanged();
         }}
       >
-        <label>Minsta vinst för fyndlistan och notiser<input inputMode="numeric" value={settings.profitThreshold} onChange={(event) => setSettings({ ...settings, profitThreshold: Number(event.target.value || 0) })} /></label>
         <label>Avdrag från utropspris till förväntat slutpris, procent<input inputMode="numeric" value={settings.haircutPct} onChange={(event) => setSettings({ ...settings, haircutPct: Number(event.target.value || 0) })} /></label>
         <label>Långliggare efter antal dagar<input inputMode="numeric" value={settings.staleAfterDays} onChange={(event) => setSettings({ ...settings, staleAfterDays: Number(event.target.value || 0) })} /></label>
         <label>Extra avdrag per 30 dagar därefter, procent<input inputMode="numeric" value={settings.staleStepPct} onChange={(event) => setSettings({ ...settings, staleStepPct: Number(event.target.value || 0) })} /></label>

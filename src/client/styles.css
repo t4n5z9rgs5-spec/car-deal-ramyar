@@ -277,3 +277,15 @@ input[type="checkbox"] { width: auto; min-height: 24px; }
   * { scroll-behavior: auto !important; transition: none !important; }
   .card, .card:hover { transform: none; }
 }
+
+.threshold-card { border: 2px solid var(--ink); background: #111; color: #f6f1e7; padding: 18px; margin: 14px 0 22px; box-shadow: 6px 6px 0 var(--neon); }
+.threshold-card h2 { margin: 2px 0 6px; color: var(--neon); }
+.threshold-card .eyebrow, .threshold-card .note { color: #cfc8b8; }
+.threshold-card .note.ok { color: var(--neon); }
+.threshold-input { display: flex; align-items: baseline; gap: 10px; margin: 10px 0; }
+.threshold-input input { font-size: 2rem; font-weight: 800; width: 9ch; background: transparent; color: var(--neon); border: 0; border-bottom: 3px solid var(--neon); padding: 4px 2px; }
+.threshold-input span { font-size: 1.2rem; color: #f6f1e7; }
+.threshold-chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 14px; }
+.threshold-card .chip { background: transparent; color: #f6f1e7; border-color: #f6f1e7; }
+.threshold-card .chip.on { background: var(--neon); color: #111; border-color: var(--neon); }
+.threshold-card button.primary:disabled { opacity: 0.4; }

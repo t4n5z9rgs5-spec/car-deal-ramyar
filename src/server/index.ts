@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import Fastify from "fastify";
 import cookie from "@fastify/cookie";
 import fastifyStatic from "@fastify/static";
-import type { Costs, DealView, Settings, SortKey, TaxModel } from "../shared/types.js";
+import { cleanThreshold, type Costs, type DealView, type Settings, type SortKey, type TaxModel } from "../shared/types.js";
 import { checkPassword, createSession, dropSession, ensurePassword, validSession } from "./auth.js";
 import { BlocketClient } from "./blocket.js";
 import { CarinfoClient } from "./carinfo.js";
@@ -192,7 +192,7 @@ app.put("/api/settings", async (request) => {
     ...current,
     ...body,
     costs: { ...current.costs, ...(body.costs ?? {}) },
-    profitThreshold: clamp(body.profitThreshold ?? current.profitThreshold, 0, 1_000_000),
+    profitThreshold: cleanThreshold(body.profitThreshold, current.profitThreshold),
     haircutPct: clamp(body.haircutPct ?? current.haircutPct, 0, 40),
     staleAfterDays: clamp(body.staleAfterDays ?? current.staleAfterDays, 0, 365),
     staleStepPct: clamp(body.staleStepPct ?? current.staleStepPct, 0, 20),

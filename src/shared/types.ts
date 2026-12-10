@@ -87,3 +87,10 @@ export const DEFAULT_SETTINGS: Settings = {
   carinfoPlateQuota: 30,
   notifyEnabled: true,
 };
+
+/** Minsta vinst i kr. Heltal mellan 0 och 1 000 000, annars behålls det gamla värdet. */
+export function cleanThreshold(value: unknown, fallback: number): number {
+  const n = typeof value === "string" ? Number(value.replace(/\s/g, "")) : Number(value);
+  if (value === null || value === undefined || value === "" || !Number.isFinite(n)) return fallback;
+  return Math.min(1_000_000, Math.max(0, Math.round(n)));
+}

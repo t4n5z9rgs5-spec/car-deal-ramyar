@@ -17,9 +17,9 @@ export async function kvSet(db: Db, key: string, value: string) {
 }
 
 const settingsCache = new WeakMap<object, { at: number; raw: string | null }>();
-const SETTINGS_TTL_MS = 30_000;
+const SETTINGS_TTL_MS = 15_000;
 
-/** Inställningarna ändras sällan. Mitt i ett svep räcker det att läsa dem var 30:e sekund. */
+/** Inställningarna ändras sällan. Mitt i ett svep räcker det att läsa dem var 15:e sekund. */
 export async function getSettings(db: Db): Promise<Settings> {
   const cached = settingsCache.get(db);
   let raw: string | null;
