@@ -168,7 +168,16 @@ async function tick(db: Db, blocket: BlocketClient, carinfo: CarinfoClient) {
     return;
   }
   // Marknadsmodellen: tränas om dagligen (oftare medan databasen växer), sedan värderas allt om i små steg.
-  if (nextPollAt - Date.now() > 15_000 && (await marketMaintenance(db))) return;
+  if (nextPollAt - Date.now() > 15_000 && Date.now() > marketBackoffUntil) {
+    // Fel i marknadsmodellen får aldrig stoppa avläsningen eller svepet.
+    try {
+      if (await marketMaintenance(db)) return;
+    } catch (error) {
+      marketBackoffUntil = Date.now() + 20 * 60 * 1000;
+      marketQueue = null;
+      console.log(`marknadsmodell: fel, försöker igen om 20 min: ${String((error as Error)?.message ?? error).slice(0, 200)}`);
+    }
+  }
   if (await sweepDue(db)) {
     runtime.phase = "fullt svep";
     await stepSweep(db, blocket);
@@ -194,6 +203,7 @@ let marketQueueVersion: string | null = null;
 let marketCheckAt = 0;
 const MARKET_RETRAIN_MS = 24 * 60 * 60 * 1000;
 const MARKET_GROWTH_MS = 2 * 60 * 60 * 1000;
+let marketBackoffUntil = 0;
 
 /** Returnerar true om den gjorde något (så att tick avslutas och nästa avläsning hinns med). */
 async function marketMaintenance(db: Db): Promise<boolean> {

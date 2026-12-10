@@ -111,21 +111,33 @@ export async function marketModel(db: Db): Promise<MarketModel | null> {
 
 // ---------- träning i avläsningen ----------
 
+const TRAIN_PAGE = 4000;
+
 export async function loadTrainingRows(db: Db, now = Date.now()): Promise<MarketInput[]> {
   const out: MarketInput[] = [];
   let after = 0;
   for (;;) {
-    const rows = await db.all<Record<string, any>>(
-      `SELECT rowid AS rid, ${MARKET_COLUMNS} FROM listings
-       WHERE rowid > ? AND (status = 'active' OR (status = 'gone' AND gone_at > ?))
-       ORDER BY rowid LIMIT 20000`,
-      after,
-      now - 120 * 86_400_000,
-    );
+    // Små sidor (Turso stänger långa svar) och några nya försök vid nätfel.
+    let rows: Array<Record<string, any>> = [];
+    for (let attempt = 0; ; attempt++) {
+      try {
+        rows = await db.all<Record<string, any>>(
+          `SELECT rowid AS rid, ${MARKET_COLUMNS} FROM listings
+           WHERE rowid > ? AND (status = 'active' OR (status = 'gone' AND gone_at > ?))
+           ORDER BY rowid LIMIT ${TRAIN_PAGE}`,
+          after,
+          now - 120 * 86_400_000,
+        );
+        break;
+      } catch (error) {
+        if (attempt >= 3) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 2000 * (attempt + 1)));
+      }
+    }
     if (!rows.length) break;
     for (const row of rows) out.push(rowToMarket(row));
     after = Number(rows[rows.length - 1].rid);
-    if (rows.length < 20000) break;
+    if (rows.length < TRAIN_PAGE) break;
   }
   return out;
 }
