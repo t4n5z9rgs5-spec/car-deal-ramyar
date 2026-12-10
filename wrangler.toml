@@ -10,4 +10,4 @@ not_found_handling = "single-page-application"
 run_worker_first = true
 
 [vars]
-PUBLIC_URL = "https://car-deal.example.workers.dev"
+PUBLIC_URL = "https://car-deal.car-deal-ramyar.workers.dev"
