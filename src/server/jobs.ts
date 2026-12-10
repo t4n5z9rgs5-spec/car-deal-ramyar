@@ -1,4 +1,4 @@
-import { BlocketBlocked, BlocketClient } from "./blocket.js";
+import { BlocketBlocked, BlocketClient, type SearchPage } from "./blocket.js";
 import { CarinfoClient } from "./carinfo.js";
 import {
   addQuota,
@@ -16,12 +16,15 @@ import {
   nextCarinfo,
   notifyReady,
   quotaUsed,
-  revalueThinModels,
+  queueCarinfoCandidates,
+  planUpsert,
   saveCarinfoCache,
   syncAlerts,
   upsertListings,
   valueListings,
   valuePending,
+  valueSlice,
+  type Statement,
 } from "./catalog.js";
 import { getSettings, kvGet, kvSet, type Db } from "./db.js";
 import { assessHealth } from "./health.js";
@@ -127,6 +130,23 @@ export async function crawlUntil(db: Db, blocket: BlocketClient, carinfo: Carinf
     await tick(db, blocket, carinfo);
     if (Date.now() - before < 200) await sleep(400);
   }
+  await flushSweep(db);
+}
+
+let lastHousekeepAt = 0;
+const HOUSEKEEP_MS = 60_000;
+
+/**
+ * Larm, push, Car.info-kön. Det här är billiga anrop var för sig men ett tiotal nätverksrundor,
+ * så under ett svep körs de högst en gång i minuten i stället för efter varje sida.
+ */
+async function housekeeping(db: Db, carinfo: CarinfoClient, force = false) {
+  if (!force && Date.now() - lastHousekeepAt < HOUSEKEEP_MS) return;
+  lastHousekeepAt = Date.now();
+  await notifyDeals(db);
+  await queueCarinfoCandidates(db);
+  await drainCarinfo(db, carinfo);
+  await raiseHealth(db);
 }
 
 async function tick(db: Db, blocket: BlocketClient, carinfo: CarinfoClient) {
@@ -136,6 +156,7 @@ async function tick(db: Db, blocket: BlocketClient, carinfo: CarinfoClient) {
     await raiseHealth(db);
     return;
   }
+  // Nya annonser först, var minut, även mitt i ett svep.
   if (forcePoll || Date.now() >= nextPollAt) {
     forcePoll = false;
     await runPoll(db, blocket);
@@ -147,22 +168,24 @@ async function tick(db: Db, blocket: BlocketClient, carinfo: CarinfoClient) {
   if (await sweepDue(db)) {
     runtime.phase = "fullt svep";
     await stepSweep(db, blocket);
-    await valuePending(db, 12);
-    await notifyDeals(db);
-    await raiseHealth(db);
+    // Värdering sker per färdig skiva i stepSweep. Här bara det som är billigt och sällan.
+    await housekeeping(db, carinfo);
     return;
   }
-  const valued = await valuePending(db, 20);
+  const valued = await valuePending(db, 300);
   if (valued > 0) {
     runtime.phase = "värderar lagrade bilar";
     await notifyDeals(db);
   } else if (Date.now() + 20_000 < nextPollAt) {
     runtime.phase = "väntar på nya annonser";
+    await queueCarinfoCandidates(db);
     await drainCarinfo(db, carinfo);
   }
-  await raiseHealth(db);
+  await housekeeping(db, carinfo);
   if (valued === 0) await sleep(800);
 }
+
+const BULK_NEW_PAGE = 30;
 
 async function runPoll(db: Db, blocket: BlocketClient) {
   runtime.phase = "läser nya annonser";
@@ -196,9 +219,12 @@ async function runPoll(db: Db, blocket: BlocketClient) {
     });
     pages += 1;
     runtime.phase = `läser nya annonser, sida ${page}`;
-    if (touched.length) await valueListings(db, touched);
-    await notifyDeals(db);
-    await offerCarinfo(db, touched);
+    // Vid kallstart är hela sidan ny. Då väntar värderingen tills skivan är färdigläst, annars blir den fel och långsam.
+    if (touched.length && touched.length <= BULK_NEW_PAGE) {
+      await valueListings(db, touched);
+      await notifyDeals(db);
+      await offerCarinfo(db, touched);
+    }
     if (decision === "overlap") {
       overlap = true;
       break;
@@ -230,12 +256,12 @@ async function runPoll(db: Db, blocket: BlocketClient) {
 async function offerCarinfo(db: Db, ids: string[]) {
   if (!ids.length) return;
   const settings = await getSettings(db);
-  for (const id of ids) {
-    const row = await db.get<{ id: string; regno: string | null; net_profit: number | null; origin: string }>(
-      "SELECT id, regno, net_profit, origin FROM listings WHERE id = ?",
-      id,
-    );
-    if (!row?.regno) continue;
+  const rows = await db.all<{ id: string; regno: string | null; net_profit: number | null; origin: string }>(
+    `SELECT id, regno, net_profit, origin FROM listings WHERE id IN (${ids.map(() => "?").join(",")})`,
+    ...ids,
+  );
+  for (const row of rows) {
+    if (!row.regno) continue;
     if (row.origin === "incremental" && (row.net_profit ?? -1) >= settings.profitThreshold) {
       await enqueueCarinfo(db, row.id, row.regno, "candidate");
     }
@@ -247,9 +273,12 @@ async function drainCarinfo(db: Db, carinfo: CarinfoClient) {
     runtime.phase = "Car.info är pausad efter ett stopp";
     return;
   }
+  const settings = await getSettings(db);
+  const valLeft = carinfo.configured() && (await quotaUsed(db, "val")) < settings.carinfoDailyQuota;
+  const plateLeft = (await quotaUsed(db, "plate")) < settings.carinfoPlateQuota;
+  if (!valLeft && !plateLeft) return;
   const job = await nextCarinfo(db);
   if (!job) return;
-  const settings = await getSettings(db);
   const cache = await carinfoCache(db, job.regno);
   const now = Date.now();
   const factsFresh = Boolean(cache?.facts_at && now - Number(cache.facts_at) < 30 * 86_400_000);
@@ -321,6 +350,7 @@ async function notifyDeals(db: Db) {
 }
 
 async function sweepDue(db: Db): Promise<boolean> {
+  if (live) return true;
   const running = await db.get("SELECT id FROM sweeps WHERE status = 'running' LIMIT 1");
   if (running) return true;
   if (forceSweep) return true;
@@ -329,13 +359,50 @@ async function sweepDue(db: Db): Promise<boolean> {
   return Date.now() - last > 24 * 60 * 60 * 1000;
 }
 
+/** Svepet hålls i minnet. Pekaren (flera hundra kB) skrivs till databasen sällan, inte efter varje sida. */
+let live: SweepRow | null = null;
+let unsavedSteps = 0;
+const SAVE_EVERY_STEPS = 8;
+let prefetched: { key: string; promise: Promise<SearchPage> } | null = null;
+
+function markStep(sweep: SweepRow): Statement[] {
+  unsavedSteps += 1;
+  if (unsavedSteps < SAVE_EVERY_STEPS) return [];
+  unsavedSteps = 0;
+  return [saveStatement(sweep)];
+}
+
+/** Hämtar nästa sida medan databasen skriver den förra. Fortfarande ett anrop i taget mot Blocket. */
+function prefetchPage(blocket: BlocketClient, sweepId: number, slice: Slice, pageNo: number) {
+  const promise = blocket.search({ ...slice.params, page: String(pageNo) });
+  promise.catch(() => undefined);
+  prefetched = { key: `${sweepId}|${slice.key}|${pageNo}`, promise };
+}
+
+/** Glömmer det som hålls i minnet, som vid en ny process. Används av tester. */
+export function resetSweepMemory() {
+  live = null;
+  prefetched = null;
+  unsavedSteps = 0;
+  nextPollAt = 0;
+  lastHousekeepAt = 0;
+}
+
+export async function flushSweep(db: Db) {
+  if (live && unsavedSteps > 0) {
+    unsavedSteps = 0;
+    await saveSweep(db, live);
+  }
+}
+
 async function stepSweep(db: Db, blocket: BlocketClient) {
-  let sweep = await loadSweep(db);
+  let sweep = live ?? (await loadSweep(db));
   if (!sweep) {
     forceSweep = false;
     sweep = await beginSweep(db, blocket);
     if (!sweep) return;
   }
+  live = sweep;
   const cursor = sweep.cursor;
   if (cursor.index >= cursor.slices.length) {
     await finishSweep(db, sweep);
@@ -344,9 +411,15 @@ async function stepSweep(db: Db, blocket: BlocketClient) {
   const slice = cursor.slices[cursor.index];
   const pageNo = cursor.page || 1;
   runtime.phase = `fullt svep ${cursor.index + 1}/${cursor.slices.length}: ${slice.label}`;
-  let page;
+  let page: SearchPage;
   try {
-    page = await blocket.search({ ...slice.params, page: String(pageNo) });
+    const wanted = `${sweep.id}|${slice.key}|${pageNo}`;
+    const early = prefetched;
+    prefetched = null;
+    page =
+      early && early.key === wanted
+        ? await early.promise
+        : await blocket.search({ ...slice.params, page: String(pageNo) });
   } catch (error) {
     if (error instanceof BlocketBlocked) throw error;
     slice.retries = (slice.retries ?? 0) + 1;
@@ -374,25 +447,34 @@ async function stepSweep(db: Db, blocket: BlocketClient) {
     }
   }
   if (pageNo === 1) slice.reported = page.matchCount || slice.reported;
-  if (page.pagingCurrent === pageNo) {
-    await upsertListings(db, page.docs, {
-      origin: "sweep",
-      sweepId: sweep.id,
-      sliceKey: slice.key,
-      now: Date.now(),
-    });
-  }
   const done =
     page.pagingCurrent !== pageNo ||
     page.end ||
     page.docs.length === 0 ||
     pageNo >= page.pagingLast ||
     pageNo >= 50;
+  if (!done) prefetchPage(blocket, sweep.id, slice, pageNo + 1);
+  const planned =
+    page.pagingCurrent === pageNo
+      ? (
+          await planUpsert(db, page.docs, {
+            origin: "sweep",
+            sweepId: sweep.id,
+            sliceKey: slice.key,
+            now: Date.now(),
+          })
+        ).statements
+      : [];
   if (!done) {
     cursor.page = pageNo + 1;
-    await saveSweep(db, sweep);
+    // Sidans skrivningar och (ibland) pekaren går i ett enda anrop till databasen.
+    await db.batch([...planned, ...markStep(sweep)]);
+    if (sweep.pages % 25 === 0) {
+      console.log(`svep sidor=${sweep.pages} skiva=${cursor.index + 1}/${cursor.slices.length} ${slice.label}`);
+    }
     return;
   }
+  await db.batch(planned);
   const fetched = (await db.get<{ n: number }>("SELECT COUNT(*) AS n FROM listings WHERE last_sweep_id = ? AND slice_key = ?", sweep.id, slice.key))?.n ?? 0;
   if (sliceMismatch(slice.reported, fetched) && (slice.retries ?? 0) < 1 && !slice.force) {
     slice.retries = 1;
@@ -403,13 +485,17 @@ async function stepSweep(db: Db, blocket: BlocketClient) {
   if (sliceMismatch(slice.reported, fetched) || (slice.force && slice.reported > SLICE_CAP)) {
     await noteGap(db, sweep, slice, `Blocket ${slice.reported}, lästa ${fetched}`);
     cursor.failed.push(slice);
+    cursor.index += 1;
+    cursor.page = 1;
+    await saveSweep(db, sweep);
   } else {
     await db.run("UPDATE gaps SET resolved_at = ? WHERE slice_key = ? AND resolved_at IS NULL", Date.now(), slice.key);
-    await revalueThinModels(db, sweep.id, slice.key);
+    // Skivan är komplett i databasen, så nu går det att värdera dess modeller på riktigt.
+    await valueSlice(db, sweep.id, slice.key);
+    cursor.index += 1;
+    cursor.page = 1;
+    await db.batch(markStep(sweep));
   }
-  cursor.index += 1;
-  cursor.page = 1;
-  await saveSweep(db, sweep);
   if (sweep.pages % 25 === 0) {
     console.log(`svep sidor=${sweep.pages} skiva=${cursor.index}/${cursor.slices.length}`);
   }
@@ -449,6 +535,7 @@ async function beginSweep(db: Db, blocket: BlocketClient): Promise<SweepRow | nu
 }
 
 async function finishSweep(db: Db, sweep: SweepRow) {
+  prefetched = null;
   if (sweep.cursor.pass < 2 && sweep.cursor.failed.length) {
     sweep.cursor = {
       slices: sweep.cursor.failed.map((slice) => ({ ...slice, force: Boolean(slice.force), retries: 0 })),
@@ -480,6 +567,8 @@ async function finishSweep(db: Db, sweep: SweepRow) {
   );
   await kvSet(db, "last_sweep_done_at", String(Date.now()));
   forceSweep = false;
+  live = null;
+  unsavedSteps = 0;
 }
 
 async function noteGap(db: Db, sweep: SweepRow, slice: Slice, detail: string) {
@@ -506,14 +595,17 @@ async function loadSweep(db: Db): Promise<SweepRow | null> {
   };
 }
 
+function saveStatement(sweep: SweepRow): Statement {
+  return {
+    sql: "UPDATE sweeps SET pages=?, gaps=?, cursor_json=? WHERE id=?",
+    args: [sweep.pages, sweep.gaps, JSON.stringify(sweep.cursor), sweep.id],
+  };
+}
+
 async function saveSweep(db: Db, sweep: SweepRow) {
-  await db.run(
-    "UPDATE sweeps SET pages=?, gaps=?, cursor_json=? WHERE id=?",
-    sweep.pages,
-    sweep.gaps,
-    JSON.stringify(sweep.cursor),
-    sweep.id,
-  );
+  unsavedSteps = 0;
+  const statement = saveStatement(sweep);
+  await db.run(statement.sql, ...statement.args);
 }
 
 async function raiseHealth(db: Db) {

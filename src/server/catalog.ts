@@ -28,9 +28,22 @@ const UPDATE_LISTING = `UPDATE listings SET
     WHERE id=?`;
 
 /** Skriver bara nya bilar och sådant som faktiskt ändrats, för att hålla Turso-kvoten. */
-export async function upsertListings(db: Db, docs: MappedListing[], meta: UpsertMeta): Promise<string[]> {
+export type Statement = { sql: string; args: Array<string | number | null> };
+
+export async function upsertListings(db: Db, docs: MappedListing[], meta: UpsertMeta, extra: Statement[] = []): Promise<string[]> {
+  const plan = await planUpsert(db, docs, meta);
+  await db.batch([...plan.statements, ...extra]);
+  return plan.touched;
+}
+
+/** Läser vad som redan finns (en fråga) och bygger skrivningarna, utan att skriva. */
+export async function planUpsert(
+  db: Db,
+  docs: MappedListing[],
+  meta: UpsertMeta,
+): Promise<{ touched: string[]; statements: Statement[] }> {
   const incoming = docs.filter((doc) => doc.id);
-  if (!incoming.length) return [];
+  if (!incoming.length) return { touched: [], statements: [] };
   const placeholders = incoming.map(() => "?").join(",");
   const existingRows = await db.all<{
     id: string;
@@ -44,7 +57,7 @@ export async function upsertListings(db: Db, docs: MappedListing[], meta: Upsert
   );
   const existing = new Map(existingRows.map((row) => [row.id, row]));
   const touched: string[] = [];
-  const statements: Array<{ sql: string; args: Array<string | number | null> }> = [];
+  const statements: Statement[] = [];
   for (const doc of incoming) {
     const prior = existing.get(doc.id);
     if (!prior) {
@@ -80,40 +93,68 @@ export async function upsertListings(db: Db, docs: MappedListing[], meta: Upsert
     }
     if (changed) touched.push(doc.id);
   }
-  await db.batch(statements);
-  return touched;
+  return { touched, statements };
 }
 
 export async function valueListings(db: Db, ids: string[], now = Date.now()): Promise<void> {
-  for (const id of ids) await valueOne(db, id, now);
+  await valueMany(db, ids, now);
 }
 
-/** Bara modeller i den färdiga skivan, inte hela tabellen. */
-export async function revalueThinModels(db: Db, sweepId: number, sliceKey: string) {
+/**
+ * När en skiva är färdigläst är dess modeller kompletta i databasen. Då värderas alla
+ * väntande bilar i de modellerna, och modeller som tidigare var "för få jämförbara" prövas igen.
+ * Allt sker modellvis med få anrop, inte bil för bil.
+ */
+export async function valueSlice(db: Db, sweepId: number, sliceKey: string, now = Date.now()): Promise<number> {
   const models = await db.all<{ make_key: string; model_key: string }>(
-    "SELECT DISTINCT make_key, model_key FROM listings WHERE last_sweep_id = ? AND slice_key = ?",
+    "SELECT DISTINCT make_key, model_key FROM listings WHERE last_sweep_id = ? AND slice_key = ? AND make_key IS NOT NULL AND model_key IS NOT NULL",
     sweepId,
     sliceKey,
   );
-  for (const model of models) {
-    await db.run(
-      `UPDATE listings SET needs_value = 1
-       WHERE status = 'active' AND make_key = ? AND model_key = ? AND needs_value = 0
-         AND unvalued_reason LIKE 'För få%'`,
-      model.make_key,
-      model.model_key,
-    );
-  }
+  if (!models.length) return 0;
+  const clause = models.map(() => "(make_key = ? AND model_key = ?)").join(" OR ");
+  const args = models.flatMap((model) => [model.make_key, model.model_key]);
+  await db.run(
+    `UPDATE listings SET needs_value = 1
+     WHERE status = 'active' AND needs_value = 0 AND unvalued_reason LIKE 'För få%' AND (${clause})`,
+    ...args,
+  );
+  const rows = await db.all<{ id: string }>(
+    `SELECT id FROM listings WHERE status = 'active' AND needs_value = 1 AND (${clause})`,
+    ...args,
+  );
+  await valueMany(db, rows.map((row) => row.id), now);
+  return rows.length;
 }
 
+/** Bakgrundsvärdering av det som väntar, nyast först. Grupperar per modell. */
 export async function valuePending(db: Db, limit: number, now = Date.now()): Promise<number> {
   const rows = await db.all<{ id: string }>(
     `SELECT id FROM listings WHERE status = 'active' AND needs_value = 1
      ORDER BY published_at DESC LIMIT ?`,
     limit,
   );
-  for (const row of rows) await valueOne(db, row.id, now);
+  await valueMany(db, rows.map((row) => row.id), now);
   return rows.length;
+}
+
+/** Bilar med tillräcklig vinst läggs i Car.info-kön, de nyaste först. Ett anrop, oavsett om bilen kom från svep eller avläsning. */
+export async function queueCarinfoCandidates(db: Db, limit = 40, now = Date.now()): Promise<number> {
+  const settings = await getSettings(db);
+  const result = await db.run(
+    `INSERT OR IGNORE INTO carinfo_queue(regno, listing_id, reason, created_at, published_at)
+     SELECT regno, id, 'candidate', ?, COALESCE(published_at, 0) FROM listings
+     WHERE status = 'active' AND regno IS NOT NULL AND regno != '' AND unvalued_reason IS NULL
+       AND net_profit >= ? AND published_at > ?
+       AND regno NOT IN (SELECT regno FROM carinfo_cache WHERE valued_at > ?)
+     ORDER BY published_at DESC LIMIT ?`,
+    now,
+    settings.profitThreshold,
+    now - 7 * 86_400_000,
+    now - 21 * 86_400_000,
+    limit,
+  );
+  return result.changes;
 }
 
 export async function recomputeStoredProfits(db: Db, now = Date.now()) {
@@ -134,46 +175,85 @@ export async function recomputeStoredProfits(db: Db, now = Date.now()) {
   await db.batch(statements);
 }
 
-async function valueOne(db: Db, id: string, now: number) {
-  const row = await db.get<Record<string, any>>("SELECT * FROM listings WHERE id = ?", id);
-  if (!row || row.status !== "active") return;
+const POOL_COLUMNS = `id, regno, price, year, mileage_mil, fuel, transmission, facts_gearbox, drive, facts_drive,
+  engine_liters, facts_liters, engine_token, power_hp, facts_hp, segment, heading, location, url, spec, published_at,
+  make_key, model_key`;
+
+/**
+ * Värderar många bilar med få anrop: en fråga för bilarna, en per modell för jämförelsepoolen
+ * och en gemensam skrivning. Samma urval av jämförelser som tidigare, men utan ett nätverksanrop per bil.
+ */
+export async function valueMany(db: Db, ids: string[], now = Date.now()): Promise<void> {
+  const unique = [...new Set(ids)];
+  if (!unique.length) return;
   const settings = await getSettings(db);
-  const target = toComp(row);
-  if (!target.makeKey || !target.modelKey) {
-    writeValue(db, row, settings, now, {
-      reason: "Saknar märke eller modell",
-      blocketValue: null,
-      privateMedian: null,
-      dealerMedian: null,
-      p25: null,
-      p75: null,
-      compCount: 0,
-      compPrivate: 0,
-      compDealer: 0,
-      mileageSlope: null,
-      regressionUsed: false,
-      confidence: 0,
-      engineNote: "",
-    });
-    return;
+  const rows: Array<Record<string, any>> = [];
+  for (let i = 0; i < unique.length; i += 200) {
+    const chunk = unique.slice(i, i + 200);
+    rows.push(
+      ...(await db.all<Record<string, any>>(
+        `SELECT * FROM listings WHERE id IN (${chunk.map(() => "?").join(",")})`,
+        ...chunk,
+      )),
+    );
   }
-  const pool = (
-    await db.all<Record<string, any>>(
-      `SELECT * FROM listings WHERE status = 'active' AND make_key = ? AND model_key = ?
-       AND price >= 2500 AND year BETWEEN ? AND ? AND id != ?`,
-      target.makeKey,
-      target.modelKey,
-      (target.year ?? 0) - 1,
-      (target.year ?? 0) + 1,
-      target.id,
-    )
-  ).map(toComp);
-  const valued = valueAgainst(target, pool);
-  await writeValue(db, row, settings, now, valued);
+  const statements: Statement[] = [];
+  const groups = new Map<string, Array<Record<string, any>>>();
+  for (const row of rows) {
+    if (row.status !== "active") continue;
+    const target = toComp(row);
+    if (!target.makeKey || !target.modelKey) {
+      statements.push(
+        valueStatement(row, settings, now, {
+          reason: "Saknar märke eller modell",
+          blocketValue: null,
+          privateMedian: null,
+          dealerMedian: null,
+          p25: null,
+          p75: null,
+          compCount: 0,
+          compPrivate: 0,
+          compDealer: 0,
+          mileageSlope: null,
+          regressionUsed: false,
+          confidence: 0,
+          engineNote: "",
+        }),
+      );
+      continue;
+    }
+    const key = `${target.makeKey}\u0000${target.modelKey}`;
+    groups.set(key, [...(groups.get(key) ?? []), row]);
+  }
+  for (const members of groups.values()) {
+    const first = toComp(members[0]);
+    const years = members.map((row) => row.year).filter((year): year is number => typeof year === "number");
+    let pool: Array<ReturnType<typeof toComp>> = [];
+    if (years.length) {
+      pool = (
+        await db.all<Record<string, any>>(
+          `SELECT ${POOL_COLUMNS} FROM listings WHERE status = 'active' AND make_key = ? AND model_key = ?
+           AND price >= 2500 AND year BETWEEN ? AND ?`,
+          first.makeKey,
+          first.modelKey,
+          Math.min(...years) - 1,
+          Math.max(...years) + 1,
+        )
+      ).map(toComp);
+    }
+    for (const row of members) {
+      const target = toComp(row);
+      const year = target.year ?? 0;
+      const comps = pool.filter(
+        (comp) => comp.id !== target.id && comp.year != null && comp.year >= year - 1 && comp.year <= year + 1,
+      );
+      statements.push(valueStatement(row, settings, now, valueAgainst(target, comps)));
+    }
+  }
+  await db.batch(statements);
 }
 
-async function writeValue(
-  db: Db,
+function valueStatement(
   row: Record<string, any>,
   settings: Settings,
   now: number,
@@ -192,7 +272,7 @@ async function writeValue(
     confidence: number;
     engineNote: string;
   },
-) {
+): Statement {
   const blend = blendMarket({
     blocket: valued.blocketValue,
     carinfoPrivate: row.carinfo_private,
@@ -218,11 +298,12 @@ async function writeValue(
     settings,
     now,
   );
-  await db.run(
-    `UPDATE listings SET needs_value=0, valued_at=?, comp_count=?, comp_private=?, comp_dealer=?,
+  return {
+    sql: `UPDATE listings SET needs_value=0, valued_at=?, comp_count=?, comp_private=?, comp_dealer=?,
      blocket_value=?, private_median=?, dealer_median=?, p25=?, p75=?, mileage_slope=?, regression_used=?,
      blended_value=?, spread_pct=?, confidence=?, unvalued_reason=?, suspicious=?, expected_sale=?,
      net_profit=?, margin_pct=?, risk=?, moms=?, haircut_used=?, engine_note=? WHERE id=?`,
+    args: [
     now,
     valued.compCount,
     valued.compPrivate,
@@ -247,7 +328,8 @@ async function writeValue(
     profit.haircut,
     valued.engineNote,
     row.id,
-  );
+    ],
+  };
 }
 
 function priceRow(row: Record<string, any>, settings: Settings, now: number) {
@@ -614,7 +696,7 @@ export async function updateDeal(
   if (patch.haircutPct !== undefined) {
     await db.run("UPDATE listings SET haircut_override=? WHERE id=?", patch.haircutPct, id);
   }
-  await valueOne(db, id, Date.now());
+  await valueMany(db, [id], Date.now());
 }
 
 export function toCard(row: Record<string, any>, taxDefault: TaxModel): DealCard {

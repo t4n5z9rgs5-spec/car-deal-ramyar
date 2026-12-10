@@ -38,7 +38,7 @@ export class Sql {
       for (const statement of statements) await this.run(statement.sql, ...statement.args);
       return;
     }
-    const chunk = 40;
+    const chunk = 150;
     for (let i = 0; i < statements.length; i += chunk) {
       await client.batch(
         statements.slice(i, i + chunk).map((statement) => ({ sql: statement.sql, args: statement.args as InArgs })),
