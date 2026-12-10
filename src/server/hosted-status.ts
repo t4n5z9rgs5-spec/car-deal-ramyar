@@ -1,5 +1,6 @@
 import { coverageSnapshot, delayStats } from "./catalog.js";
 import { kvGet, type Db } from "./kv.js";
+import { cached } from "./ui-cache.js";
 
 /** Status från databasen, så webben på Cloudflare ser avläsningen som körs på GitHub. */
 export async function hostedStatus(db: Db) {
@@ -21,7 +22,7 @@ export async function hostedStatus(db: Db) {
     },
     coverage: snap,
     ratio: snap.blocketTotal ? snap.active / snap.blocketTotal : null,
-    delays: await delayStats(db),
+    delays: await cached(db, "delay_stats", 10 * 60_000, () => delayStats(db)),
     sweep: cursor
       ? { running: true, index: cursor.index, total: cursor.slices.length, pages: running?.pages ?? 0, label: cursor.slices[cursor.index]?.label ?? "", pass: cursor.pass }
       : { running: false, pages: 0, index: 0, total: 0, label: "", pass: 0 },

@@ -116,6 +116,8 @@ async function seed(): Promise<Db> {
     { id: "e", make: "Audi", makeKey: "audi", model: "A6", modelKey: "a6", heading: "Audi A6", mileageMil: null, price: 180_000, transmission: "Manuell", drive: "fwd", year: 2017 },
     { id: "f", mileageMil: 9_000, price: 100_000, year: 2018 },
     { id: "g", mileageMil: 7_000, price: 110_000, year: 2018 },
+    { id: "h", make: "Fiat", makeKey: "fiat", model: "500", modelKey: "500", heading: "Fiat 500", mileageMil: 4_000, price: 70_000, year: 2019 },
+    { id: "i", make: "Fiat", makeKey: "fiat", model: "Panda", modelKey: "panda", heading: "Fiat Panda", mileageMil: 4_500, price: 60_000, year: 2019 },
   ];
   await upsertListings(db, specs.map(car), { origin: "incremental", sweepId: null, sliceKey: null, now: Date.now() });
   const set = async (id: string, v: Record<string, unknown>) => {
@@ -125,10 +127,12 @@ async function seed(): Promise<Db> {
   const valued = { needs_value: 0, unvalued_reason: null };
   await set("a", { ...valued, net_profit: 40_000, margin_pct: 20, confidence: 90, market_lo: 170_000, p25: 160_000, market_flags: "[]" });
   await set("b", { ...valued, net_profit: 25_000, margin_pct: 15, confidence: 75, market_lo: 130_000, market_flags: "[]" });
-  await set("c", { ...valued, net_profit: 12_000, margin_pct: 12, confidence: 72, market_lo: 80_000, market_flags: "[\"leasing eller övertagande\"]" });
-  await set("d", { ...valued, net_profit: 55_000, margin_pct: 22, confidence: 71, market_lo: 190_000, market_flags: "[\"annonsen nämner fel eller skada\"]" });
+  await set("c", { ...valued, net_profit: 12_000, margin_pct: 12, confidence: 72, market_lo: 80_000, market_flags: "[]" });
+  await set("d", { ...valued, net_profit: 55_000, margin_pct: 22, confidence: 71, market_lo: 190_000, market_flags: "[]" });
   await set("e", { ...valued, net_profit: 18_000, margin_pct: 9, confidence: 80, market_lo: 200_000, market_flags: "[]" });
   await set("f", { needs_value: 0, unvalued_reason: "Misstänkt lågt pris", net_profit: 70_000, confidence: 30 });
+  await set("h", { ...valued, net_profit: 11_000, margin_pct: 10, confidence: 75, market_lo: 90_000, market_flags: "[\"leasing eller övertagande\"]" });
+  await set("i", { ...valued, net_profit: 13_000, margin_pct: 11, confidence: 75, market_lo: 80_000, market_flags: "[\"annonsen nämner fel eller skada\"]" });
   await set("g", { needs_value: 0, unvalued_reason: null, net_profit: 5_000, confidence: 85, market_lo: 130_000, market_flags: "[]" });
   return db;
 }
@@ -137,7 +141,8 @@ const ids = async (db: Db, filter: Partial<typeof DEFAULT_FILTER>) => (await que
 
 test("standard: fynd över gränsen, högst vinst först, ovärderade och för låg vinst utesluts", async () => {
   const db = await seed();
-  assert.deepEqual(await ids(db, {}), ["d", "a", "b", "e", "c"]);
+  assert.deepEqual(await ids(db, {}), ["d", "a", "b", "e", "c"], "leasing (h) och fel/skada (i) är aldrig säkra fynd");
+  assert.deepEqual((await ids(db, { view: "osakra" })).sort(), ["h", "i"]);
 });
 
 test("minsta vinst och miltal filtreras i databasen", async () => {
@@ -169,9 +174,10 @@ test("år, pris, säkerhet, säkra fynd, leasing och skada", async () => {
   // säkra: confidence >= 70, pris under marknadens låga, vinst > 0. Bil g har för låg vinst för fynd men syns i "alla".
   assert.deepEqual((await ids(db, { sureOnly: true })).sort(), ["a", "b", "e"]);
   assert.ok((await ids(db, { view: "all", sureOnly: true })).includes("g"));
-  assert.ok(!(await ids(db, { hideLeasing: true })).includes("c"));
-  assert.ok(!(await ids(db, { hideDefect: true })).includes("d"));
-  assert.equal((await ids(db, { hideLeasing: true, hideDefect: true })).length, 3);
+  assert.ok((await ids(db, { view: "all" })).includes("h"));
+  assert.ok(!(await ids(db, { view: "all", hideLeasing: true })).includes("h"));
+  assert.ok(!(await ids(db, { view: "all", hideDefect: true })).includes("i"));
+  assert.equal((await ids(db, { view: "all", hideLeasing: true, hideDefect: true })).length, 7);
 });
 
 test("sorteringar ger rätt ordning", async () => {
@@ -186,15 +192,15 @@ test("sorteringar ger rätt ordning", async () => {
 test("osäkra: över gränsen men under säkerhetskravet", async () => {
   const db = await seed();
   await db.run("UPDATE listings SET confidence = 40 WHERE id = 'b'");
-  assert.deepEqual(await ids(db, { view: "osakra" }), ["b"]);
+  assert.deepEqual((await ids(db, { view: "osakra" })).sort(), ["b", "h", "i"]);
   assert.ok(!(await ids(db, {})).includes("b"));
 });
 
 test("vyerna ovärderade och alla", async () => {
   const db = await seed();
   assert.deepEqual(await ids(db, { view: "unvalued" }), ["f"]);
-  assert.equal((await ids(db, { view: "all" })).length, 7);
-  assert.equal((await queryDeals(db, { ...DEFAULT_FILTER, view: "all" }, 1)).total, 7);
+  assert.equal((await ids(db, { view: "all" })).length, 9);
+  assert.equal((await queryDeals(db, { ...DEFAULT_FILTER, view: "all" }, 1)).total, 9);
 });
 
 test("sidindelning över hela databasen, inte bara första sidan", async () => {
@@ -221,8 +227,8 @@ test("facetter räknar märken, modeller och bränslen", async () => {
   const volvo = facets.makes.find((make) => make.key === "volvo")!;
   assert.equal(volvo.n, 5);
   assert.equal(volvo.models[0].key, "v60");
-  assert.equal(facets.makes.length, 3);
-  assert.equal(facets.fuels.find((f) => f.value === "Diesel")?.n, 6);
+  assert.equal(facets.makes.length, 4);
+  assert.equal(facets.fuels.find((f) => f.value === "Diesel")?.n, 8);
   assert.equal(facets.gearboxes.find((f) => f.value === "Manuell")?.n, 1);
   assert.equal(facets.drives.find((f) => f.value === "fwd")?.n, 1);
   assert.ok(facets.locations.some((l) => l.value === "Malmö"));

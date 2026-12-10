@@ -56,7 +56,11 @@ export function App() {
   }, [route.name]);
   useEffect(() => {
     if (route.name === "list" || (route.name === "detail" && route.from === "list")) setListSeen(true);
-    if (mainRef.current) mainRef.current.scrollTop = route.name === "detail" ? 0 : scrollMemo.current[route.name] ?? 0;
+    const top = route.name === "detail" ? 0 : scrollMemo.current[route.name] ?? 0;
+    if (mainRef.current) mainRef.current.scrollTop = top;
+    // Bilder och listan kan ändra höjd efter första målningen, så försök igen en gång.
+    const frame = requestAnimationFrame(() => { if (mainRef.current && Math.abs(mainRef.current.scrollTop - top) > 4) mainRef.current.scrollTop = top; });
+    return () => cancelAnimationFrame(frame);
   }, [route]);
 
   const boot = useCallback(async () => {
@@ -79,10 +83,12 @@ export function App() {
   useEffect(() => {
     if (authed !== "yes") return;
     let stop = false;
-    const load = () => api<Status>("/api/status").then((data) => { if (!stop) setStatus(data); }).catch(() => undefined);
+    // En gång i minuten räcker, och inte alls medan fliken är dold. Statusen är dyr att räkna fram.
+    const load = () => { if (document.visibilityState === "hidden") return; api<Status>("/api/status").then((data) => { if (!stop) setStatus(data); }).catch(() => undefined); };
     void load();
-    const timer = setInterval(load, 15000);
-    return () => { stop = true; clearInterval(timer); };
+    const timer = setInterval(load, 60000);
+    document.addEventListener("visibilitychange", load);
+    return () => { stop = true; clearInterval(timer); document.removeEventListener("visibilitychange", load); };
   }, [authed]);
 
   if (authed === "loading") return <main className="login"><p>Öppnar Car Deal…</p></main>;

@@ -39,10 +39,12 @@ export function buildDealQuery(filter: DealFilter, ctx: QueryContext): BuiltQuer
   // Samma definition som listDeals i catalog.ts: fynd är värderade med den nya modellen och säkra nog,
   // osäkra är resten som ändå ligger över vinstgränsen.
   const MODEL = "(market_version IS NOT NULL OR NOT EXISTS (SELECT 1 FROM kv WHERE key = 'market_meta'))";
+  // Leasing, övertag, fel eller skada, "köpes" och pris utan moms är aldrig säkra fynd, hur hög säkerheten än är.
+  const CLEAN = "COALESCE(market_flags, '') NOT LIKE '%leasing eller övertagande%' AND COALESCE(market_flags, '') NOT LIKE '%fel eller skada%' AND COALESCE(market_flags, '') NOT LIKE '%köpes eller byte%' AND COALESCE(market_flags, '') NOT LIKE '%utan moms%'";
   if (filter.view === "fynd") {
-    add(`unvalued_reason IS NULL AND needs_value = 0 AND net_profit >= ? AND ${MODEL} AND COALESCE(confidence, 0) >= ?`, filter.minProfit ?? ctx.threshold, ctx.minConfidence);
+    add(`unvalued_reason IS NULL AND needs_value = 0 AND net_profit >= ? AND ${MODEL} AND COALESCE(confidence, 0) >= ? AND ${CLEAN}`, filter.minProfit ?? ctx.threshold, ctx.minConfidence);
   } else if (filter.view === "osakra") {
-    add(`unvalued_reason IS NULL AND needs_value = 0 AND net_profit >= ? AND (NOT ${MODEL} OR COALESCE(confidence, 0) < ?)`, filter.minProfit ?? ctx.threshold, ctx.minConfidence);
+    add(`unvalued_reason IS NULL AND needs_value = 0 AND net_profit >= ? AND (NOT ${MODEL} OR COALESCE(confidence, 0) < ? OR NOT (${CLEAN}))`, filter.minProfit ?? ctx.threshold, ctx.minConfidence);
   } else {
     if (filter.view === "unvalued") add("(needs_value = 1 OR unvalued_reason IS NOT NULL)");
     if (filter.minProfit != null) add("net_profit >= ?", filter.minProfit);
@@ -85,7 +87,7 @@ export function buildDealQuery(filter: DealFilter, ctx: QueryContext): BuiltQuer
   if (filter.sureOnly) {
     // Samma regel som notiserna: värderad, tillräckligt säker och under det troliga spannet.
     add(
-      "unvalued_reason IS NULL AND needs_value = 0 AND net_profit > 0 AND COALESCE(confidence, 0) >= ? AND price <= COALESCE(market_lo, p25, price)",
+      `unvalued_reason IS NULL AND needs_value = 0 AND net_profit > 0 AND COALESCE(confidence, 0) >= ? AND price <= COALESCE(market_lo, p25, price) AND ${CLEAN}`,
       ctx.minConfidence,
     );
   }

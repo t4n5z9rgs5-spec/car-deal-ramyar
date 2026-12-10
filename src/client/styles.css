@@ -30,7 +30,7 @@ a { color: var(--green); }
 .app {
   height: 100dvh;
   display: grid;
-  grid-template-rows: auto auto 1fr;
+  grid-template-rows: auto minmax(0, 1fr) auto;
 }
 .top {
   position: sticky;
@@ -432,3 +432,7 @@ input[type="checkbox"] { width: auto; min-height: 24px; }
 @media (prefers-reduced-motion: reduce) {
   .heart.on, .sheet { animation: none; }
 }
+
+/* Menyn: sex flikar ska få plats på en smal telefon */
+.nav { justify-content: space-between; gap: 0; padding: 0 6px calc(8px + env(safe-area-inset-bottom)); border-top: 1px solid var(--line); }
+.nav button { flex: 1 1 auto; padding: 0 4px; letter-spacing: 0.04em; font-size: 11px; white-space: nowrap; }

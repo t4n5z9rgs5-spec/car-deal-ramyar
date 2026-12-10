@@ -61,11 +61,13 @@ export function Card({ deal, onOpen, onHeart }: { deal: DealCard; onOpen: (id: s
   const profit = deal.netProfit;
   const fresh = Boolean(deal.publishedAt && Date.now() - deal.publishedAt < 30 * 60_000);
   const fav = deal.favorite;
+  const bigGain = deal.price != null && deal.price > 0 && deal.netProfit != null && deal.netProfit / deal.price > 0.4;
   return (
     <article className={`card${fresh ? " new" : ""}${fav?.gone ? " gone" : ""}`}>
       <Heart on={Boolean(deal.isFavorite)} onToggle={() => onHeart(deal)} label={deal.heading} />
       <button className="card-open" onClick={() => onOpen(deal.id)}>
         {deal.image ? <img className="photo" alt="" loading="lazy" src={deal.image} referrerPolicy="no-referrer" /> : null}
+        {bigGain ? <div className="fav-badges"><span className="badge bad">Ovanligt stor vinst, kolla annonsen noga (fel pris, skada eller felvärdering?)</span></div> : null}
         {fav ? (
           <div className="fav-badges">
             {fav.gone ? <span className="badge dark">Såld eller borttagen</span> : null}

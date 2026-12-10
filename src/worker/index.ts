@@ -19,6 +19,7 @@ import { addFavorite, deleteSavedFilter, ensureUiTables, favoriteFor, listFavori
 import { getSettings, kvGet, saveSettings, type Db } from "../server/kv.js";
 import { parseLookup } from "../server/lookup.js";
 import { hostedStatus } from "../server/hosted-status.js";
+import { cached } from "../server/ui-cache.js";
 import { runWatchdog } from "./watchdog.js";
 import { Sql, retryPolicy } from "../server/sql-client.js";
 
@@ -163,7 +164,7 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     const settings = await getSettings(store);
     return json({
       ...(await hostedStatus(store)),
-      backtest: await backtestSummary(store),
+      backtest: await cached(store, "backtest", 10 * 60_000, () => backtestSummary(store)),
       alerts: await openAlerts(store),
       carinfo: {
         configured: false,
