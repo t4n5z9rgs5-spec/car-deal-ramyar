@@ -161,17 +161,24 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     return json({ deal, comps: await compsFor(store, id, 80) });
   }
   if (path === "/api/status") {
-    const settings = await getSettings(store);
+    const [settings, hosted, backtest, alerts, valUsed, plateUsed] = await Promise.all([
+      getSettings(store),
+      hostedStatus(store),
+      cached(store, "backtest", 10 * 60_000, () => backtestSummary(store)),
+      openAlerts(store),
+      quotaUsed(store, "val"),
+      quotaUsed(store, "plate"),
+    ]);
     return json({
-      ...(await hostedStatus(store)),
-      backtest: await cached(store, "backtest", 10 * 60_000, () => backtestSummary(store)),
-      alerts: await openAlerts(store),
+      ...hosted,
+      backtest,
+      alerts,
       carinfo: {
         configured: false,
         paused: false,
-        valuationUsed: await quotaUsed(store, "val"),
+        valuationUsed: valUsed,
         valuationQuota: settings.carinfoDailyQuota,
-        plateUsed: await quotaUsed(store, "plate"),
+        plateUsed,
         plateQuota: settings.carinfoPlateQuota,
       },
       threshold: settings.profitThreshold,
