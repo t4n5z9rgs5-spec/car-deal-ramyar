@@ -10,6 +10,7 @@
     "start": "tsx src/server/index.ts",
     "build": "vite build",
     "test": "tsx --test test/*.ts",
+    "crawl": "tsx src/server/crawl-main.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

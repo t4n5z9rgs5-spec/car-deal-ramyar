@@ -1,0 +1,52 @@
+name: crawl
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Backup if the chain stops. Avoid the top of the hour, when GitHub delays crons.
+    - cron: "17 */6 * * *"
+
+concurrency:
+  group: car-deal-crawl
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+  contents: write
+
+jobs:
+  crawl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - name: Read Blocket and value cars
+        run: npm run crawl
+        env:
+          CRAWL_BUDGET_MS: "19800000"
+          BLOCKET_GAP_MS: "450"
+          TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+          CARINFO_USERNAME: ${{ secrets.CARINFO_USERNAME }}
+          CARINFO_PASSWORD: ${{ secrets.CARINFO_PASSWORD }}
+          CARINFO_DAILY_QUOTA: ${{ secrets.CARINFO_DAILY_QUOTA }}
+          CARINFO_PLATE_QUOTA: ${{ secrets.CARINFO_PLATE_QUOTA }}
+          PUBLIC_URL: ${{ secrets.PUBLIC_URL }}
+          CARDEAL_PASSWORD: ${{ secrets.CARDEAL_PASSWORD }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Weekly commit so the schedule is not disabled
+        if: github.event_name == 'schedule'
+        run: |
+          git config user.email "actions@users.noreply.github.com"
+          git config user.name "car-deal"
+          git fetch origin crawl-heartbeat || true
+          git checkout -B crawl-heartbeat
+          date -u +%Y-%m-%dT%H:%M:%SZ > heartbeat.txt
+          git add heartbeat.txt
+          git commit -m "heartbeat" || exit 0
+          git push origin crawl-heartbeat

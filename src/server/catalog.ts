@@ -1,7 +1,7 @@
 import type { Costs, DealCard, DealView, Settings, SortKey, TaxModel } from "../shared/types.js";
 import type { MappedListing } from "./blocket.js";
 import type { PlateFacts } from "./carinfo.js";
-import { getSettings, kvGet, kvSet, type Db } from "./db.js";
+import { getSettings, kvGet, kvSet, type Db } from "./kv.js";
 import { computeProfit, haircutPct, riskScore } from "./profit.js";
 import { blendMarket, valueAgainst, type CompCar } from "./valuation.js";
 
@@ -547,19 +547,22 @@ export async function getDeal(db: Db, id: string): Promise<DealCard | null> {
   return row ? toCard(row, (await getSettings(db)).taxModel) : null;
 }
 
-export async function compsFor(db: Db, id: string) {
+export async function compsFor(db: Db, id: string, poolLimit = 400) {
   const row = await db.get<Record<string, any>>("SELECT * FROM listings WHERE id = ?", id);
   if (!row) return null;
   const target = toComp(row);
   const pool = (
     await db.all<Record<string, any>>(
       `SELECT * FROM listings WHERE status = 'active' AND make_key = ? AND model_key = ?
-       AND price >= 2500 AND year BETWEEN ? AND ? AND id != ?`,
+       AND price >= 2500 AND year BETWEEN ? AND ? AND id != ?
+       ORDER BY ABS(COALESCE(mileage_mil, 0) - ?) LIMIT ?`,
       target.makeKey,
       target.modelKey,
       (target.year ?? 0) - 1,
       (target.year ?? 0) + 1,
       target.id,
+      target.mileageMil ?? 0,
+      poolLimit,
     )
   ).map(toComp);
   const valued = valueAgainst(target, pool);

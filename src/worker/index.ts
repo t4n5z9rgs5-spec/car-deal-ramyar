@@ -1,0 +1,218 @@
+import { createClient } from "@libsql/client/web";
+import type { Costs, Settings, TaxModel } from "../shared/types.js";
+import { BlocketClient } from "../server/blocket.js";
+import {
+  compsFor,
+  dealCosts,
+  enqueueCarinfo,
+  filterOptions,
+  getDeal,
+  listDeals,
+  openAlerts,
+  quotaUsed,
+  updateDeal,
+  upsertListings,
+} from "../server/catalog.js";
+import { backtestSummary } from "../server/catalog.js";
+import { getSettings, kvGet, saveSettings, type Db } from "../server/kv.js";
+import { parseLookup } from "../server/lookup.js";
+import { hostedStatus } from "../server/hosted-status.js";
+import { Sql } from "../server/sql-client.js";
+
+type AssetFetcher = { fetch(input: RequestInfo, init?: RequestInit): Promise<Response> };
+
+export interface Env {
+  ASSETS: AssetFetcher;
+  TURSO_DATABASE_URL: string;
+  TURSO_AUTH_TOKEN: string;
+  CARDEAL_PASSWORD: string;
+  PUBLIC_URL?: string;
+}
+
+let database: Db | undefined;
+
+function db(env: Env): Db {
+  if (!database) {
+    database = new Sql(createClient({ url: env.TURSO_DATABASE_URL, authToken: env.TURSO_AUTH_TOKEN }));
+  }
+  return database;
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname === "/health") return json({ ok: true });
+    if (url.pathname.startsWith("/api/")) return api(request, env, url);
+    return env.ASSETS.fetch(request);
+  },
+};
+
+async function api(request: Request, env: Env, url: URL): Promise<Response> {
+  const path = url.pathname;
+  const store = db(env);
+  if (path !== "/api/login" && path !== "/api/health") {
+    const token = cookie(request, "cd_session");
+    if (!(await sessionOk(store, token))) return json({ error: "Logga in" }, 401);
+  }
+  if (request.method === "POST" && path === "/api/login") {
+    const body = (await request.json()) as { password?: string };
+    if (!(await sameSecret(body.password ?? "", env.CARDEAL_PASSWORD ?? ""))) return json({ error: "Fel lösenord" }, 401);
+    const token = crypto.randomUUID();
+    await store.run("INSERT INTO sessions(token, expires_at) VALUES(?, ?)", token, Date.now() + 30 * 86_400_000);
+    return json({ ok: true }, 200, { "set-cookie": sessionCookie(token, url.protocol === "https:") });
+  }
+  if (request.method === "POST" && path === "/api/logout") {
+    const token = cookie(request, "cd_session");
+    if (token) await store.run("DELETE FROM sessions WHERE token = ?", token);
+    return json({ ok: true }, 200, { "set-cookie": "cd_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax" });
+  }
+  if (path === "/api/me") return json({ ok: true });
+  if (path === "/api/deals" && request.method === "GET") {
+    const view = url.searchParams.get("view");
+    const sort = url.searchParams.get("sort");
+    return json(await listDeals(store, {
+      view: view === "unvalued" || view === "all" ? view : "fynd",
+      sort: sort === "profit" || sort === "margin" || sort === "price" || sort === "risk" ? sort : "newest",
+      page: Math.max(1, Number(url.searchParams.get("page") ?? 1)),
+      pageSize: 20,
+      q: url.searchParams.get("q") ?? undefined,
+      make: url.searchParams.get("make") ?? undefined,
+      fuel: url.searchParams.get("fuel") ?? undefined,
+      segment: url.searchParams.get("segment") ?? undefined,
+      yearMin: num(url.searchParams.get("yearMin")),
+      yearMax: num(url.searchParams.get("yearMax")),
+      priceMin: num(url.searchParams.get("priceMin")),
+      priceMax: num(url.searchParams.get("priceMax")),
+    }));
+  }
+  const dealMatch = path.match(/^\/api\/deals\/([^/]+)$/);
+  if (dealMatch && request.method === "GET") {
+    const deal = await getDeal(store, dealMatch[1]);
+    if (!deal) return json({ error: "Bilen finns inte" }, 404);
+    const extra = await dealCosts(store, dealMatch[1]);
+    return json({ deal, costs: extra?.costs, costsCustom: extra?.custom ?? false, haircutOverride: extra?.haircut ?? null, taxOverride: extra?.tax ?? null, comps: await compsFor(store, dealMatch[1], 80) });
+  }
+  if (dealMatch && request.method === "PATCH") {
+    if (!(await getDeal(store, dealMatch[1]))) return json({ error: "Bilen finns inte" }, 404);
+    const body = (await request.json()) as { costs?: Costs; taxModel?: TaxModel | null; haircutPct?: number | null };
+    await updateDeal(store, dealMatch[1], body);
+    return json({ deal: await getDeal(store, dealMatch[1]), comps: await compsFor(store, dealMatch[1], 80) });
+  }
+  if (path === "/api/lookup" && request.method === "POST") {
+    const body = (await request.json()) as { query?: string };
+    const query = parseLookup(String(body.query ?? ""));
+    if (!query.id && !query.regno && query.text.length < 2) return json({ error: "Klistra in en Blocket-länk eller ett registreringsnummer" }, 400);
+    let id = query.id && (await getDeal(store, query.id))?.id;
+    if (!id && query.regno) {
+      const row = await store.get<{ id: string }>("SELECT id FROM listings WHERE regno = ? AND status = 'active' ORDER BY published_at DESC LIMIT 1", query.regno);
+      id = row?.id;
+    }
+    if (!id) {
+      try {
+        const page = await new BlocketClient(800).search({ page: "1", q: query.id ?? query.regno ?? query.text });
+        const doc = page.docs.find((item) => (query.id && item.id === query.id) || (query.regno && item.regno === query.regno)) ?? page.docs[0];
+        if (!doc) return json({ error: "Hittade ingen begagnad bil på Blocket" }, 404);
+        await upsertListings(store, [doc], { origin: "lookup", sweepId: null, sliceKey: null, now: Date.now() });
+        id = doc.id;
+      } catch {
+        return json({ error: "Blocket svarade inte från webbkanten. Bilen värderas i nästa avläsning om den redan finns." }, 502);
+      }
+    }
+    const deal = await getDeal(store, id);
+    if (deal?.regno) await enqueueCarinfo(store, id, deal.regno, "ondemand");
+    return json({ deal, comps: await compsFor(store, id, 80) });
+  }
+  if (path === "/api/status") {
+    const settings = await getSettings(store);
+    return json({
+      ...(await hostedStatus(store)),
+      backtest: await backtestSummary(store),
+      alerts: await openAlerts(store),
+      carinfo: {
+        configured: false,
+        paused: false,
+        valuationUsed: await quotaUsed(store, "val"),
+        valuationQuota: settings.carinfoDailyQuota,
+        plateUsed: await quotaUsed(store, "plate"),
+        plateQuota: settings.carinfoPlateQuota,
+      },
+      threshold: settings.profitThreshold,
+      blocketBlocked: false,
+    });
+  }
+  if (path === "/api/settings" && request.method === "GET") return json(await getSettings(store));
+  if (path === "/api/settings" && request.method === "PUT") {
+    const body = (await request.json()) as Partial<Settings>;
+    const current = await getSettings(store);
+    const next: Settings = {
+      ...current,
+      ...body,
+      costs: { ...current.costs, ...(body.costs ?? {}) },
+      taxModel: body.taxModel === "vmb" || body.taxModel === "avdrag" || body.taxModel === "ingen" ? body.taxModel : current.taxModel,
+    };
+    await saveSettings(store, next);
+    return json(next);
+  }
+  if (path === "/api/filters") return json(await filterOptions(store));
+  if (path === "/api/push/key") {
+    const raw = await kvGet(store, "vapid");
+    if (!raw) return json({ error: "Push-nyckeln skapas av första avläsningen." }, 503);
+    return json({ publicKey: (JSON.parse(raw) as { publicKey: string }).publicKey });
+  }
+  if (path === "/api/push/subscribe" && request.method === "POST") {
+    const body = (await request.json()) as { endpoint?: string; keys?: { p256dh?: string; auth?: string } };
+    if (!body.endpoint || !body.keys?.p256dh || !body.keys.auth) return json({ error: "Ofullständig prenumeration" }, 400);
+    await store.run(
+      `INSERT INTO push_subs(endpoint, p256dh, auth, created_at) VALUES(?, ?, ?, ?)
+       ON CONFLICT(endpoint) DO UPDATE SET p256dh=excluded.p256dh, auth=excluded.auth`,
+      body.endpoint, body.keys.p256dh, body.keys.auth, Date.now(),
+    );
+    return json({ ok: true });
+  }
+  if (path === "/api/push/subscribe" && request.method === "DELETE") {
+    const body = (await request.json()) as { endpoint?: string };
+    if (body.endpoint) await store.run("DELETE FROM push_subs WHERE endpoint = ?", body.endpoint);
+    return json({ ok: true });
+  }
+  if (path === "/api/jobs/poll" || path === "/api/jobs/sweep") {
+    return json({ ok: true, note: "Avläsningen körs på GitHub Actions, inte i webbläsaren." });
+  }
+  return json({ error: "Saknas" }, 404);
+}
+
+async function sessionOk(store: Db, token: string | undefined): Promise<boolean> {
+  if (!token) return false;
+  const row = await store.get<{ expires_at: number }>("SELECT expires_at FROM sessions WHERE token = ?", token);
+  return Boolean(row && row.expires_at > Date.now());
+}
+
+async function sameSecret(input: string, expected: string): Promise<boolean> {
+  if (!expected) return false;
+  const enc = new TextEncoder();
+  const digest = async (value: string) => new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(value)));
+  const a = await digest(input);
+  const b = await digest(expected);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < a.length; i += 1) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+function cookie(request: Request, name: string): string | undefined {
+  const header = request.headers.get("cookie") ?? "";
+  const part = header.split(";").map((item) => item.trim()).find((item) => item.startsWith(`${name}=`));
+  return part ? decodeURIComponent(part.slice(name.length + 1)) : undefined;
+}
+
+function sessionCookie(token: string, secure: boolean): string {
+  return `cd_session=${token}; Path=/; Max-Age=${30 * 86400}; HttpOnly; SameSite=Lax${secure ? "; Secure" : ""}`;
+}
+
+function json(body: unknown, status = 200, extra: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...extra } });
+}
+
+function num(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}

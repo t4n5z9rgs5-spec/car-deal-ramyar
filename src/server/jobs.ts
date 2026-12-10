@@ -26,6 +26,8 @@ import {
 import { getSettings, kvGet, kvSet, type Db } from "./db.js";
 import { assessHealth } from "./health.js";
 import { bootPlan, decidePage } from "./incremental.js";
+import { parseLookup } from "./lookup.js";
+export { parseLookup } from "./lookup.js";
 import { sendPush } from "./push.js";
 import { SLICE_CAP, leavesFromTree, sliceMismatch, splitOversized, type Slice } from "./slices.js";
 
@@ -114,6 +116,17 @@ export function startJobs(db: Db, blocket: BlocketClient, carinfo: CarinfoClient
 export function stopJobs() {
   stopped = true;
   if (timer) clearTimeout(timer);
+}
+
+/** Kör samma jobb som servern, men bara tills tidsgränsen. Används av GitHub Actions. */
+export async function crawlUntil(db: Db, blocket: BlocketClient, carinfo: CarinfoClient, deadlineMs: number) {
+  stopped = false;
+  runtime.phase = "hämtar ikapp nya annonser";
+  while (!stopped && Date.now() < deadlineMs) {
+    const before = Date.now();
+    await tick(db, blocket, carinfo);
+    if (Date.now() - before < 200) await sleep(400);
+  }
 }
 
 async function tick(db: Db, blocket: BlocketClient, carinfo: CarinfoClient) {
@@ -550,16 +563,6 @@ export async function statusPayload(db: Db) {
     lastSweepDoneAt: Number((await kvGet(db, "last_sweep_done_at")) ?? 0) || null,
     everCompletedSweep: (await kvGet(db, "ever_completed_sweep")) === "1",
   };
-}
-
-export function parseLookup(raw: string): { id?: string; regno?: string; text: string } {
-  const text = raw.trim();
-  const item = text.match(/blocket\.se\/(?:mobility\/)?item\/(\d+)/i);
-  if (item) return { id: item[1], text };
-  if (/^\d{6,}$/.test(text)) return { id: text, text };
-  const regno = text.toUpperCase().replace(/[^A-Z0-9]/g, "");
-  if (/^[A-Z]{3}\d{2}[A-Z0-9]$/.test(regno) || /^[A-Z]{3}\d{3}$/.test(regno)) return { regno, text };
-  return { text };
 }
 
 export async function fetchListing(blocket: BlocketClient, query: { id?: string; regno?: string; text: string }) {

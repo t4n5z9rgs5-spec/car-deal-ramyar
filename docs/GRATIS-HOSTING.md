@@ -1,81 +1,81 @@
-# Car Deal dygnet runt, utan betalkort
+# Car Deal utan betalkort
 
-Valet är tre gratistjänster. Ingen av dem ska be om ett kort vid registrering.
+Render kräver nu ett kort även för Free, med en kontroll på 1 dollar. Den vägen är stängd. Den här uppsättningen använder bara tjänster som går att starta utan kort.
 
-| Del | Tjänst | Varför |
+Kontrollerat 10 december 2026.
+
+| Del | Tjänst | Kort vid start |
 | --- | --- | --- |
-| Appen | [Render](https://render.com) Free web service, Docker | HTTPS ingår. 512 MB RAM. 750 gratistimmar per arbetsyta och månad, vilket räcker för en tjänst som är vaken hela månaden. Inget kort krävs för gratisplanen. |
-| Databas | [Turso](https://turso.tech/pricing) Free | SQLite i molnet, inget kort, ingen paus vid inaktivitet. 5 GB, 500 miljoner radläsningar och 10 miljoner radskrivningar per månad, 100 databaser. |
-| Väckarklocka | [cron-job.org](https://cron-job.org/en/) | Helt gratis, upp till en gång i minuten. Anropet håller Render vaken. |
+| Webb och API | [Cloudflare Workers](https://developers.cloudflare.com/fundamentals/account/create-account/) med statiska filer | Nej. Kontot skapas med e-post och lösenord. Workers Free är standard och kostar 0. Kort frågas först om du uppgraderar. |
+| Avläsning och värdering | [GitHub Actions](https://docs.github.com/en/actions/concepts/billing-and-usage) på det publika repot | Nej. Vanliga runners på ett publikt repo är gratis utan minut-tak. |
+| Databas | [Turso Free](https://turso.tech/pricing) | Nej. Databasen `libsql://car-deal-ramyarali.aws-eu-north-1.turso.io` finns redan. |
 
-Hugging Face Docker Spaces kräver en betald plan. Render Postgres gratis löper ut efter 30 dagar och raderas sedan. Neon gratis har 1 GB och bara 100 beräkningstimmar per projekt och månad, och databasen somnar efter fem minuter. Supabase gratis har 500 MB och pausar projektet efter en vecka med för lite aktivitet. De räcker inte för ungefär 135 000 bilar som läses dygnet runt.
+Det som inte duger:
 
-## Gränser, med källa
+- Render Free: kort krävs för kontrollen på 1 dollar.
+- Koyeb: kort krävs, med en reservering på 29 dollar. [Koyebs pris-FAQ](https://www.koyeb.com/docs/faqs/pricing).
+- Hugging Face Docker eller CPU Basic: ett gratis konto får inte skapa den sortens Space. Det kräver PRO, som betalas med kort. [Spaces](https://huggingface.co/docs/hub/spaces-overview).
+- Deno Deploy: gratisgränsen är låst tills ett kort kopplas, och tjänsten är på väg att stängas.
+- Zeabur Free: inget kort, men tjänsten somnar vid inaktivitet. [Zeabur Free](https://zeabur.com/docs/en-US/pricing/free-plan).
+- Vercel Hobby: dokumentationen säger att planen är gratis, men inte tydligt att inget kort krävs vid registrering. Den används inte här.
+- Netlify Free: inget kort, men den är till för webbplatser med en månadspott, inte en avläsning som ska gå hela tiden.
 
-- Render Free, 512 MB RAM och 0 dollar: [render.com/pricing](https://render.com/pricing).
-- Render somnar efter 15 minuter utan besök och vaknar på ungefär en minut. Lokal disk försvinner vid sömn och omstart. 750 timmar per månad. Mycket utgående trafik kan stänga av gratistjänsten: [render.com/docs/free](https://render.com/docs/free).
-- Turso Free, inget kort, 5 GB, 500 miljoner läsningar, 10 miljoner skrivningar, 3 GB synk: [turso.tech/pricing](https://turso.tech/pricing).
-- cron-job.org är gratis och kan köras varje minut. Ett anrop avbryts efter 30 sekunder: [cron-job.org/en/faq](https://cron-job.org/en/faq/).
+## Så hänger det ihop
 
-En vaken tjänst i 31 dygn är 744 timmar. Det ligger under 750. Skapa inte en andra gratistjänst i samma arbetsyta, då tar timmarna slut.
+GitHub Actions läser Blocket, värderar bilarna och skriver till Turso. Ett jobb loopar i ungefär 5,5 timmar och startar sedan nästa jobb själv. Bara ett jobb körs åt gången. Ett schema var sjätte timme startar om kedjan om den dör.
 
-## Konton du skapar
+Cloudflare Workers servar den svenska webbappen, inklusive 3D-startsidan, och ett litet API som läser samma Turso-databas. Värderingen är redan gjord när sidan läser den. Notiser skickas från Actions, inte från Cloudflare. Lösenordet jämförs mot hemligheten `CARDEAL_PASSWORD`.
 
-1. [Render](https://dashboard.render.com/register). E-post eller GitHub. Inget kort.
-2. [Turso](https://turso.tech). GitHub. Inget kort. Stäng av overages om den frågan kommer, så att taket stoppar anrop i stället för att dra ett kort.
-3. [cron-job.org](https://console.cron-job.org/signup). E-post. Inget kort.
+Workers Free har 100 000 anrop per dag, 10 millisekunder CPU per anrop och 50 underanrop. Väntan på Turso räknas inte som CPU. Därför görs den tunga värderingen i Actions. [Workers-gränser](https://developers.cloudflare.com/workers/platform/limits/).
 
-Car.info-kontot har du redan. Det är gratiskontot, inte PRO.
+## Fördröjning
 
-## Turso
+Medan ett Actions-jobb lever ses en ny annons inom ungefär en minut, samma takt som tidigare. När jobbet byts tar det oftast under någon minut tills nästa har startat. Schemat kan dröja längre: GitHub skriver att schemalagda jobb kan försenas när belastningen är hög, särskilt vid hela klockslag. Därför ligger backupen på minut 17 var sjätte timme, och den vanliga kedjan använder `workflow_dispatch`, inte cron.
 
-1. Skapa en databas, till exempel `car-deal`, i en region nära dig.
-2. Skapa en token med läs- och skrivrätt.
-3. Kopiera databasens URL. Den börjar med `libsql://`.
+Om GitHubs IP-adresser blockeras av Blocket stannar avläsningen och täckningssidan visar det. Appen byter inte identitet och går inte runt en spärr. Nästa jobb får en annan maskin och försöker igen. En enstaka uppslagning från webbappen går via Cloudflare. Om den blockeras står felet på sidan, och bilen värderas ändå om den redan finns i lagret.
 
-## Render
+## 60 dagar utan aktivitet
 
-1. New, Web Service. Koppla repot, eller ladda upp det när det är publicerat.
-2. Välj Docker och planen Free.
-3. Health check path: `/health`.
-4. Lägg in dessa hemligheter. Skriv inte in dem i koden.
+GitHub stänger av schemalagda arbetsflöden i ett publikt repo när det inte har funnits aktivitet på 60 dagar. [Dokumentationen](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows). Kedjan via `workflow_dispatch` påverkas inte av det, så länge den lever. Backup-cronen gör det. Därför skriver backup-körningen en commit på grenen `crawl-heartbeat`. Det räknas som aktivitet och håller schemat vid liv. Missade körningar körs inte i efterhand. Om kedjan dött och schemat är av: Actions, Crawl, Enable workflow, och sedan Run workflow.
 
-| Namn | Värde |
-| --- | --- |
-| `CARDEAL_PASSWORD` | Ett långt lösenord som bara du kan |
-| `PUBLIC_URL` | Adressen Render ger, till exempel `https://car-deal.onrender.com` |
-| `TURSO_DATABASE_URL` | `libsql://...` |
-| `TURSO_AUTH_TOKEN` | Token från Turso |
-| `CARINFO_USERNAME` | Ditt Car.info-användarnamn |
-| `CARINFO_PASSWORD` | Ditt Car.info-lösenord |
-| `CARINFO_DAILY_QUOTA` | `12` |
-| `CARINFO_PLATE_QUOTA` | `30` |
-| `NODE_OPTIONS` | `--max-old-space-size=384` |
+## Konton
 
-`PUBLIC_URL` måste vara https. Då fungerar notiser till telefonen. Öppna sidan på telefonen, logga in, gå till Inställningar och slå på notiser. Lägg den på hemskärmen via webbläsarens meny. Den är en PWA.
+1. GitHub-kontot `t4n5z9rgs5-spec` finns redan. Repot är publikt: https://github.com/t4n5z9rgs5-spec/car-deal-ramyar
+2. Cloudflare: https://dash.cloudflare.com/sign-up med e-post och lösenord. Lägg inte till ett kort.
+3. Turso finns redan. Skapa en ny token i webbläsaren om den gamla inte finns kvar. Stäng av overages om frågan kommer.
 
-Lokalt, utan Turso, lämnar du `TURSO_DATABASE_URL` tom. Då används en SQLite-fil i `data/`.
+## Hemligheter, bara namnen
 
-## cron-job.org
+I GitHub, Settings, Secrets and variables, Actions:
 
-1. Skapa ett cronjob.
-2. URL: `https://din-adress.onrender.com/health`
-3. Intervall: var 10:e minut. Det är oftare än Renders 15 minuters sömn, och anropet är litet.
-4. Spara. Kör ett test. Svaret ska vara `{"ok":true}`.
+- `TURSO_DATABASE_URL`
+- `TURSO_AUTH_TOKEN`
+- `CARINFO_USERNAME`
+- `CARINFO_PASSWORD`
+- `PUBLIC_URL` (Cloudflares https-adress, behövs för notiser)
+- `CARDEAL_PASSWORD` (samma lösenord som på Cloudflare)
+- `CARINFO_DAILY_QUOTA` valfri, standard 12
+- `CARINFO_PLATE_QUOTA` valfri, standard 30
 
-`/health` läser inte databasen, så väckningen slösar inte Turso-läsningar.
+`GITHUB_TOKEN` skapas av GitHub. Lägg den inte in själv.
 
-## Vad som händer om den somnar eller startar om
+På Cloudflare, Workers, car-deal, Settings, Variables and secrets. Samma namn:
 
-Allt som måste finnas kvar ligger i Turso: bilar, sedda id, svepets pekare, prishistorik, Car.info-cache, dagsräknare och push-prenumerationer. Lösenord och push-nycklar ligger där också.
+- `TURSO_DATABASE_URL`
+- `TURSO_AUTH_TOKEN`
+- `CARDEAL_PASSWORD`
+- `PUBLIC_URL`
 
-Vid start läser appen den sparade svep-pekaren och fortsätter. Den gör också en ikapp-läsning direkt och bläddrar tills den når annonser den redan har. En annons som lades upp under ett avbrott kommer med, så länge avbrottet är kortare än Blockets tak på de senaste 2 500 annonserna. Med ungefär 500 nya annonser i timmen är det omkring fem timmar. Ett vanligt avbrott på en minut vid omstart, eller femton minuter om pingern missar ett slag, ligger långt under det.
+Car.info-lösenordet ska inte ligga på Cloudflare. Avläsningen som använder det körs bara på GitHub.
 
-Håll ett fullt svep till ungefär ett per dygn. Varje svep skriver om raderna en gång, och gratiskontot har 10 miljoner skrivningar per månad. Räkningar på statussidan cachas i en timme så att de inte läser hela tabellen var femtonde sekund.
+## Steg
 
-## Risker
+1. Hämta koden till GitHub-repot på grenen `main`. Arbetsflödet ligger i `.github/workflows/crawl.yml`.
+2. Fyll i GitHub-hemligheterna ovan. `PUBLIC_URL` kan tillfälligt vara `https://example.com` och bytas när Cloudflare-adressen finns.
+3. Actions, Crawl, Run workflow. Första körningen skapar tabellerna i Turso och push-nyckeln.
+4. På din dator, i repot: `npm install`, `npm run build`, `npx wrangler login`, `npx wrangler deploy`. Wrangler frågar inte efter ett kort.
+5. Kopiera adressen `https://car-deal.<konto>.workers.dev` till `PUBLIC_URL` både på Cloudflare och i GitHub-hemligheterna.
+6. Öppna adressen, logga in med `CARDEAL_PASSWORD`, och lägg sidan på hemskärmen. Notiser slås på under Inställningar efter att första avläsningen har skapat nyckeln.
+7. Låt Crawl stå på. Kedjan startar om sig själv. Schemat var sjätte timme är bara reserv.
 
-- Render kan stänga av en gratistjänst som skickar ovanligt mycket trafik utåt, till exempel mot Blocket. Appen håller takten nere. Blir den avstängd finns bilarna kvar i Turso, och nästa start tar igen de nyaste annonserna.
-- Blocket tillåter inte systematisk läsning utan skriftligt tillstånd. Det ändras inte av var appen körs.
-- Turso räknar rader som läses, inte bara rader som visas. Oindexerade frågor bränner kvoten. Appen använder index och undviker att läsa in alla id i minnet.
-- 750 timmar räcker till en vaken tjänst. En andra gratistjänst i samma arbetsyta gör att båda stängs av innan månaden är slut.
+Lokal utveckling utan Turso: lämna `TURSO_DATABASE_URL` tom och kör `npm start`. Då används en SQLite-fil.

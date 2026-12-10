@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { parsePlateHtml, parseValuationHtml } from "../src/server/carinfo.js";
 import { assessHealth } from "../src/server/health.js";
+import { shouldChainCrawl } from "../src/server/chain.js";
 import { bootPlan, decidePage } from "../src/server/incremental.js";
 import { parseSpec } from "../src/server/parseSpec.js";
 import { computeProfit, haircutPct } from "../src/server/profit.js";
@@ -86,6 +87,12 @@ test("Car.info blandas in och spridningen syns", () => {
   assert.ok(blend.blended != null && blend.blended < 200_000 && blend.blended > 190_000);
   assert.ok((blend.spreadPct ?? 0) > 0);
   assert.ok(blend.confidence > 60);
+});
+
+test("nästa avläsning startas när tiden är slut och kön är tom", () => {
+  assert.equal(shouldChainCrawl({ ranLongEnough: true, queued: 0 }), true);
+  assert.equal(shouldChainCrawl({ ranLongEnough: true, queued: 1 }), false);
+  assert.equal(shouldChainCrawl({ ranLongEnough: false, queued: 0 }), false);
 });
 
 test("startplanen hämtar alltid ikapp och återupptar ett pågående svep", () => {
