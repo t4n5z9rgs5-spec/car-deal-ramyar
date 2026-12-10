@@ -1,53 +1,53 @@
 import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Db } from "./db.js";
+import { kvGet, kvSet, type Db } from "./db.js";
 
 type Stored = { salt: string; hash: string };
 
-export function ensurePassword(dir: string, fromEnv: string | undefined): void {
+/** Lösenordet ligger i databasen, så en omstart på en tom disk behåller inloggningen. */
+export async function ensurePassword(db: Db, dir: string, fromEnv: string | undefined): Promise<void> {
   mkdirSync(dir, { recursive: true });
-  const file = join(dir, "password.json");
   if (fromEnv) {
-    writeFileSync(file, JSON.stringify(hashPassword(fromEnv)), { mode: 0o600 });
+    await kvSet(db, "password", JSON.stringify(hashPassword(fromEnv)));
     return;
   }
-  if (existsSync(file)) return;
+  if (await kvGet(db, "password")) return;
   const generated = randomBytes(9).toString("base64url");
-  writeFileSync(file, JSON.stringify(hashPassword(generated)), { mode: 0o600 });
+  await kvSet(db, "password", JSON.stringify(hashPassword(generated)));
   writeFileSync(join(dir, "generated-password.txt"), `${generated}\n`, { mode: 0o600 });
   console.log(`Inget CARDEAL_PASSWORD satt. Ett lösenord skrevs till ${join(dir, "generated-password.txt")}`);
 }
 
-export function checkPassword(dir: string, password: string): boolean {
-  const stored = JSON.parse(readFileSync(join(dir, "password.json"), "utf8")) as Stored;
+export async function checkPassword(db: Db, password: string): Promise<boolean> {
+  const raw = await kvGet(db, "password");
+  if (!raw) return false;
+  const stored = JSON.parse(raw) as Stored;
   const actual = scryptSync(password, Buffer.from(stored.salt, "hex"), 32);
   const expected = Buffer.from(stored.hash, "hex");
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
-export function createSession(db: Db): string {
+export async function createSession(db: Db): Promise<string> {
   const token = randomBytes(24).toString("base64url");
   const expires = Date.now() + 30 * 86_400_000;
-  db.prepare("INSERT INTO sessions(token, expires_at) VALUES(?, ?)").run(token, expires);
+  await db.run("INSERT INTO sessions(token, expires_at) VALUES(?, ?)", token, expires);
   return token;
 }
 
-export function validSession(db: Db, token: string | undefined): boolean {
+export async function validSession(db: Db, token: string | undefined): Promise<boolean> {
   if (!token) return false;
-  const row = db.prepare("SELECT expires_at FROM sessions WHERE token = ?").get(token) as
-    | { expires_at: number }
-    | undefined;
+  const row = await db.get<{ expires_at: number }>("SELECT expires_at FROM sessions WHERE token = ?", token);
   if (!row) return false;
   if (row.expires_at < Date.now()) {
-    db.prepare("DELETE FROM sessions WHERE token = ?").run(token);
+    await db.run("DELETE FROM sessions WHERE token = ?", token);
     return false;
   }
   return true;
 }
 
-export function dropSession(db: Db, token: string | undefined) {
-  if (token) db.prepare("DELETE FROM sessions WHERE token = ?").run(token);
+export async function dropSession(db: Db, token: string | undefined) {
+  if (token) await db.run("DELETE FROM sessions WHERE token = ?", token);
 }
 
 function hashPassword(password: string): Stored {

@@ -1,5 +1,10 @@
 export type PageDecision = "continue" | "overlap" | "empty" | "wrapped" | "cap";
 
+/** Vid varje start: hämta ikapp nya annonser, och fortsätt ett sparat svep om det finns. */
+export function bootPlan(hasRunningSweep: boolean): { catchUpPoll: true; resumeSweep: boolean } {
+  return { catchUpPoll: true, resumeSweep: hasRunningSweep };
+}
+
 /**
  * Fortsätt tills en hel sida redan är känd. Inget fast sidantal.
  * Taket på 50 sidor är Blockets eget, och då är det ett glapp, inte en lyckad avläsning.

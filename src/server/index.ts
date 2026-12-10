@@ -38,34 +38,34 @@ const port = Number(process.env.PORT ?? 8787);
 const dataDir = resolve(process.env.CARDEAL_DATA_DIR ?? "./data");
 const publicUrl = process.env.PUBLIC_URL ?? `http://127.0.0.1:${port}`;
 
-ensurePassword(dataDir, process.env.CARDEAL_PASSWORD);
-const db = openDatabase(resolve(dataDir, "cardeal.db"));
+const db = await openDatabase(resolve(dataDir, "cardeal.db"));
+await ensurePassword(db, dataDir, process.env.CARDEAL_PASSWORD);
 const blocket = new BlocketClient(Number(process.env.BLOCKET_GAP_MS ?? 380));
 const carinfo = new CarinfoClient(dataDir, process.env.CARINFO_USERNAME ?? "", process.env.CARINFO_PASSWORD ?? "");
-const vapid = loadVapid(dataDir, publicUrl);
+const vapid = await loadVapid(db, publicUrl);
 
 const app = Fastify({ logger: false });
 await app.register(cookie);
 
 app.addHook("onRequest", async (request, reply) => {
-  if (!request.url.startsWith("/api/") || request.url.startsWith("/api/login") || request.url === "/api/health") {
-    return;
-  }
+  const path = request.url.split("?")[0];
+  if (path === "/health" || path === "/api/health" || path === "/api/login" || !path.startsWith("/api/")) return;
   const token = (request.cookies as { cd_session?: string }).cd_session;
-  if (!validSession(db, token)) {
+  if (!(await validSession(db, token))) {
     reply.code(401).send({ error: "Logga in" });
   }
 });
 
+app.get("/health", async () => ({ ok: true }));
 app.get("/api/health", async () => ({ ok: true }));
 
 app.post("/api/login", async (request, reply) => {
   const password = (request.body as { password?: string })?.password ?? "";
-  if (!checkPassword(dataDir, password)) {
+  if (!(await checkPassword(db, password))) {
     reply.code(401).send({ error: "Fel lösenord" });
     return;
   }
-  const token = createSession(db);
+  const token = await createSession(db);
   reply.setCookie("cd_session", token, {
     httpOnly: true,
     sameSite: "lax",
@@ -77,7 +77,7 @@ app.post("/api/login", async (request, reply) => {
 });
 
 app.post("/api/logout", async (request, reply) => {
-  dropSession(db, (request.cookies as { cd_session?: string }).cd_session);
+  await dropSession(db, (request.cookies as { cd_session?: string }).cd_session);
   reply.clearCookie("cd_session", { path: "/" });
   return { ok: true };
 });
@@ -107,31 +107,31 @@ app.get("/api/deals", async (request) => {
 
 app.get("/api/deals/:id", async (request, reply) => {
   const { id } = request.params as { id: string };
-  const deal = getDeal(db, id);
+  const deal = await getDeal(db, id);
   if (!deal) {
     reply.code(404).send({ error: "Bilen finns inte" });
     return;
   }
-  const extra = dealCosts(db, id);
+  const extra = await dealCosts(db, id);
   return {
     deal,
     costs: extra?.costs,
     costsCustom: extra?.custom ?? false,
     haircutOverride: extra?.haircut ?? null,
     taxOverride: extra?.tax ?? null,
-    comps: compsFor(db, id),
+    comps: await compsFor(db, id),
   };
 });
 
 app.patch("/api/deals/:id", async (request, reply) => {
   const { id } = request.params as { id: string };
-  if (!getDeal(db, id)) {
+  if (!(await getDeal(db, id))) {
     reply.code(404).send({ error: "Bilen finns inte" });
     return;
   }
   const body = request.body as { costs?: Costs; taxModel?: TaxModel | null; haircutPct?: number | null };
-  updateDeal(db, id, body);
-  return { deal: getDeal(db, id), comps: compsFor(db, id) };
+  await updateDeal(db, id, body);
+  return { deal: await getDeal(db, id), comps: await compsFor(db, id) };
 });
 
 app.post("/api/lookup", async (request, reply) => {
@@ -141,9 +141,9 @@ app.post("/api/lookup", async (request, reply) => {
     return;
   }
   const existing = query.id
-    ? getDeal(db, query.id)
+    ? await getDeal(db, query.id)
     : query.regno
-      ? getDealByRegno(query.regno)
+      ? await getDealByRegno(query.regno)
       : null;
   let id = existing?.id;
   if (!id) {
@@ -152,30 +152,30 @@ app.post("/api/lookup", async (request, reply) => {
       reply.code(404).send({ error: "Hittade ingen begagnad bil på Blocket" });
       return;
     }
-    upsertListings(db, [doc], { origin: "lookup", sweepId: null, sliceKey: null, now: Date.now() });
+    await upsertListings(db, [doc], { origin: "lookup", sweepId: null, sliceKey: null, now: Date.now() });
     id = doc.id;
   }
-  valueListings(db, [id]);
-  const deal = getDeal(db, id);
+  await valueListings(db, [id]);
+  const deal = await getDeal(db, id);
   if (deal?.regno) {
-    enqueueCarinfo(db, id, deal.regno, "ondemand");
+    await enqueueCarinfo(db, id, deal.regno, "ondemand");
     await lookupCarinfo(db, carinfo, id, deal.regno);
   }
-  return { deal: getDeal(db, id), comps: compsFor(db, id) };
+  return { deal: await getDeal(db, id), comps: await compsFor(db, id) };
 });
 
 app.get("/api/status", async () => {
-  const settings = getSettings(db);
+  const settings = await getSettings(db);
   return {
-    ...statusPayload(db),
-    backtest: backtestSummary(db),
-    alerts: openAlerts(db),
+    ...(await statusPayload(db)),
+    backtest: await backtestSummary(db),
+    alerts: await openAlerts(db),
     carinfo: {
       configured: carinfo.configured(),
       paused: carinfo.paused(),
-      valuationUsed: quotaUsed(db, "val"),
+      valuationUsed: await quotaUsed(db, "val"),
       valuationQuota: settings.carinfoDailyQuota,
-      plateUsed: quotaUsed(db, "plate"),
+      plateUsed: await quotaUsed(db, "plate"),
       plateQuota: settings.carinfoPlateQuota,
     },
     threshold: settings.profitThreshold,
@@ -183,11 +183,11 @@ app.get("/api/status", async () => {
   };
 });
 
-app.get("/api/settings", async () => getSettings(db));
+app.get("/api/settings", async () => await getSettings(db));
 
 app.put("/api/settings", async (request) => {
   const body = request.body as Partial<Settings>;
-  const current = getSettings(db);
+  const current = await getSettings(db);
   const next: Settings = {
     ...current,
     ...body,
@@ -201,8 +201,8 @@ app.put("/api/settings", async (request) => {
     carinfoPlateQuota: clamp(body.carinfoPlateQuota ?? current.carinfoPlateQuota, 0, 80),
     taxModel: body.taxModel === "vmb" || body.taxModel === "avdrag" || body.taxModel === "ingen" ? body.taxModel : current.taxModel,
   };
-  saveSettings(db, next);
-  recomputeStoredProfits(db);
+  await saveSettings(db, next);
+  await recomputeStoredProfits(db);
   return next;
 });
 
@@ -216,16 +216,20 @@ app.post("/api/push/subscribe", async (request, reply) => {
     reply.code(400).send({ error: "Ofullständig prenumeration" });
     return;
   }
-  db.prepare(
+  await db.run(
     `INSERT INTO push_subs(endpoint, p256dh, auth, created_at) VALUES(?, ?, ?, ?)
      ON CONFLICT(endpoint) DO UPDATE SET p256dh=excluded.p256dh, auth=excluded.auth`,
-  ).run(body.endpoint, body.keys.p256dh, body.keys.auth, Date.now());
+    body.endpoint,
+    body.keys.p256dh,
+    body.keys.auth,
+    Date.now(),
+  );
   return { ok: true };
 });
 
 app.delete("/api/push/subscribe", async (request) => {
   const endpoint = (request.body as { endpoint?: string })?.endpoint;
-  if (endpoint) db.prepare("DELETE FROM push_subs WHERE endpoint = ?").run(endpoint);
+  if (endpoint) await db.run("DELETE FROM push_subs WHERE endpoint = ?", endpoint);
   return { ok: true };
 });
 
@@ -251,10 +255,11 @@ if (existsSync(clientDir)) {
   });
 }
 
-function getDealByRegno(regno: string) {
-  const row = db.prepare("SELECT id FROM listings WHERE regno = ? AND status = 'active' ORDER BY published_at DESC LIMIT 1").get(regno) as
-    | { id: string }
-    | undefined;
+async function getDealByRegno(regno: string) {
+  const row = await db.get<{ id: string }>(
+    "SELECT id FROM listings WHERE regno = ? AND status = 'active' ORDER BY published_at DESC LIMIT 1",
+    regno,
+  );
   return row ? getDeal(db, row.id) : null;
 }
 

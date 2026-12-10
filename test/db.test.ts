@@ -4,18 +4,18 @@ import type { MappedListing } from "../src/server/blocket.js";
 import { listDeals, upsertListings, valueListings } from "../src/server/catalog.js";
 import { openDatabase } from "../src/server/db.js";
 
-test("en billig bil värderas och syns som fynd, en ensam modell syns som ej värderad", () => {
-  const db = openDatabase(":memory:");
+test("en billig bil värderas och syns som fynd, en ensam modell syns som ej värderad", async () => {
+  const db = await openDatabase(":memory:");
   const docs: MappedListing[] = [];
   for (let i = 0; i < 8; i += 1) {
     docs.push(listing(`v${i}`, 200_000 - i * 2_000, 10_000 + i * 400));
   }
   docs.push(listing("fynd", 150_000, 11_000));
   docs.push({ ...listing("ensam", 80_000, 9_000), make: "Saab", model: "900", makeKey: "saab", modelKey: "900" });
-  upsertListings(db, docs, { origin: "incremental", sweepId: null, sliceKey: null, now: Date.now() });
-  valueListings(db, docs.map((doc) => doc.id));
-  const fynd = listDeals(db, { view: "fynd", sort: "newest", page: 1, pageSize: 20 });
-  const unvalued = listDeals(db, { view: "unvalued", sort: "newest", page: 1, pageSize: 20 });
+  await upsertListings(db, docs, { origin: "incremental", sweepId: null, sliceKey: null, now: Date.now() });
+  await valueListings(db, docs.map((doc) => doc.id));
+  const fynd = await listDeals(db, { view: "fynd", sort: "newest", page: 1, pageSize: 20 });
+  const unvalued = await listDeals(db, { view: "unvalued", sort: "newest", page: 1, pageSize: 20 });
   assert.ok(fynd.deals.some((deal) => deal.id === "fynd" && (deal.netProfit ?? 0) >= 10_000));
   assert.ok(unvalued.deals.some((deal) => deal.id === "ensam" && deal.unvaluedReason));
   assert.equal(fynd.deals.some((deal) => deal.id === "ensam"), false);

@@ -2,6 +2,10 @@
 
 Svensk webbapp för att hitta underprissatta begagnade bilar på Blocket och räkna ut en realistisk vinst. Den är byggd för en användare, fungerar på mobilen och kan installeras som PWA.
 
+Startvyn visar en 3D-bil, Toy Car, public domain (CC0) av Guido Odendahl (modell) och Eric Chadwick (material och scen), från [Khronos glTF Sample Assets](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/ToyCar).
+
+Gratis drift utan betalkort beskrivs i [docs/GRATIS-HOSTING.md](docs/GRATIS-HOSTING.md). Sätt `TURSO_DATABASE_URL` och `TURSO_AUTH_TOKEN` för Turso. Utan dem används en lokal SQLite-fil.
+
 Appen läser Blockets publika sök-API på servern, inte i webbläsaren. Sökningar delas i skivor så att taket på 2 500 träffar per sökning inte döljer bilar. Nya annonser läses ungefär varje minut tills sidan överlappar det som redan finns. Ett fullt svep går igenom alla märken och modeller och jämför antalet mot Blocket.
 
 Värderingen bygger i första hand på liknande annonser i den egna databasen: samma modell, bränsle och växellåda, motor och drivning när de finns, årsmodell ±1 och liknande miltal. Extremvärden tas bort. Miltal och år justeras när underlaget räcker. Privat- och företagsannonser visas var för sig. Eftersom köp och försäljning sker privat används privatutrop som försäljningspris när det finns minst fem sådana jämförelser.

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { parsePlateHtml, parseValuationHtml } from "../src/server/carinfo.js";
 import { assessHealth } from "../src/server/health.js";
-import { decidePage } from "../src/server/incremental.js";
+import { bootPlan, decidePage } from "../src/server/incremental.js";
 import { parseSpec } from "../src/server/parseSpec.js";
 import { computeProfit, haircutPct } from "../src/server/profit.js";
 import { leavesFromTree, sliceMismatch } from "../src/server/slices.js";
@@ -86,6 +86,11 @@ test("Car.info blandas in och spridningen syns", () => {
   assert.ok(blend.blended != null && blend.blended < 200_000 && blend.blended > 190_000);
   assert.ok((blend.spreadPct ?? 0) > 0);
   assert.ok(blend.confidence > 60);
+});
+
+test("startplanen hämtar alltid ikapp och återupptar ett pågående svep", () => {
+  assert.deepEqual(bootPlan(true), { catchUpPoll: true, resumeSweep: true });
+  assert.equal(bootPlan(false).resumeSweep, false);
 });
 
 test("inkrementell läsning stannar först när hela sidan är känd", () => {

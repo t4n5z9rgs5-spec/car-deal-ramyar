@@ -69,7 +69,12 @@ await send("Runtime.evaluate", {
   awaitPromise: true,
 });
 await send("Page.navigate", { url: "http://127.0.0.1:8787/" });
-await new Promise((resolve) => setTimeout(resolve, 1500));
+await new Promise((resolve) => setTimeout(resolve, 4500));
+await shot("02-hem");
+await send("Runtime.evaluate", {
+  expression: `[...document.querySelectorAll('.nav button')].find(b=>b.textContent.includes('Fynd'))?.click()`,
+});
+await new Promise((resolve) => setTimeout(resolve, 1200));
 await shot("02-fynd");
 const deal = await send("Runtime.evaluate", {
   expression: `document.querySelector('.card') ? 'yes' : document.body.innerText.slice(0,200)`,
@@ -104,5 +109,10 @@ await send("Runtime.evaluate", {
 });
 await new Promise((resolve) => setTimeout(resolve, 900));
 await shot("06-fynd-desktop");
+await send("Runtime.evaluate", {
+  expression: `[...document.querySelectorAll('.nav button')].find(b=>b.textContent.includes('Hem'))?.click()`,
+});
+await new Promise((resolve) => setTimeout(resolve, 2500));
+await shot("07-hem-desktop");
 ws.close();
 chrome.kill();

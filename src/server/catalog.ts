@@ -12,116 +12,132 @@ export type UpsertMeta = {
   now: number;
 };
 
-export function upsertListings(db: Db, docs: MappedListing[], meta: UpsertMeta): string[] {
-  const touched: string[] = [];
-  const find = db.prepare(
-    "SELECT price, mileage_mil, power_hp FROM listings WHERE id = ?",
-  );
-  const insert = db.prepare(`INSERT INTO listings (
+const INSERT_LISTING = `INSERT INTO listings (
     id, regno, heading, make, model, make_key, model_key, spec, year, mileage_mil, fuel, transmission,
     drive, engine_liters, engine_token, power_hp, price, price_ex_vat, segment, location, org_name, url,
     image, published_at, first_seen_at, last_seen_at, origin, slice_key, last_sweep_id, needs_value, status, miss_count
-  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'active', 0)`);
-  const update = db.prepare(`UPDATE listings SET
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'active', 0)`;
+
+const UPDATE_LISTING = `UPDATE listings SET
     regno=?, heading=?, make=?, model=?, make_key=?, model_key=?, spec=?, year=?, mileage_mil=?, fuel=?,
     transmission=?, drive=?, engine_liters=?, engine_token=?, power_hp=COALESCE(facts_hp, ?), price=?, price_ex_vat=?,
     segment=?, location=?, org_name=?, url=?, image=?, published_at=?, last_seen_at=?,
     slice_key=COALESCE(?, slice_key), last_sweep_id=COALESCE(?, last_sweep_id),
     needs_value=CASE WHEN ? = 1 THEN 1 ELSE needs_value END,
     status='active', gone_at=NULL, miss_count=0
-    WHERE id=?`);
-  const priceLog = db.prepare("INSERT INTO price_history(listing_id, price, seen_at) VALUES(?, ?, ?)");
-  db.exec("BEGIN");
-  try {
-    for (const doc of docs) {
-      if (!doc.id) continue;
-      const existing = find.get(doc.id) as { price: number | null; mileage_mil: number | null } | undefined;
-      if (!existing) {
-        insert.run(
+    WHERE id=?`;
+
+/** Skriver bara nya bilar och sådant som faktiskt ändrats, för att hålla Turso-kvoten. */
+export async function upsertListings(db: Db, docs: MappedListing[], meta: UpsertMeta): Promise<string[]> {
+  const incoming = docs.filter((doc) => doc.id);
+  if (!incoming.length) return [];
+  const placeholders = incoming.map(() => "?").join(",");
+  const existingRows = await db.all<{
+    id: string;
+    price: number | null;
+    mileage_mil: number | null;
+    last_sweep_id: number | null;
+    slice_key: string | null;
+  }>(
+    `SELECT id, price, mileage_mil, last_sweep_id, slice_key FROM listings WHERE id IN (${placeholders})`,
+    ...incoming.map((doc) => doc.id),
+  );
+  const existing = new Map(existingRows.map((row) => [row.id, row]));
+  const touched: string[] = [];
+  const statements: Array<{ sql: string; args: Array<string | number | null> }> = [];
+  for (const doc of incoming) {
+    const prior = existing.get(doc.id);
+    if (!prior) {
+      statements.push({
+        sql: INSERT_LISTING,
+        args: [
           doc.id, doc.regno, doc.heading, doc.make, doc.model, doc.makeKey, doc.modelKey, doc.spec, doc.year,
           doc.mileageMil, doc.fuel, doc.transmission, doc.drive, doc.engineLiters, doc.engineToken, doc.powerHp,
           doc.price, doc.priceExVat, doc.segment, doc.location, doc.orgName, doc.url, doc.image, doc.publishedAt,
           meta.now, meta.now, meta.origin, meta.sliceKey, meta.sweepId,
-        );
-        if (doc.price != null) priceLog.run(doc.id, doc.price, meta.now);
-        touched.push(doc.id);
-        continue;
+        ],
+      });
+      if (doc.price != null) {
+        statements.push({ sql: "INSERT INTO price_history(listing_id, price, seen_at) VALUES(?, ?, ?)", args: [doc.id, doc.price, meta.now] });
       }
-      const changed = existing.price !== doc.price || existing.mileage_mil !== doc.mileageMil;
-      update.run(
+      touched.push(doc.id);
+      continue;
+    }
+    const changed = prior.price !== doc.price || prior.mileage_mil !== doc.mileageMil;
+    const sameSweep = (prior.last_sweep_id ?? null) === meta.sweepId && (meta.sliceKey == null || prior.slice_key === meta.sliceKey);
+    if (!changed && sameSweep) continue;
+    statements.push({
+      sql: UPDATE_LISTING,
+      args: [
         doc.regno, doc.heading, doc.make, doc.model, doc.makeKey, doc.modelKey, doc.spec, doc.year, doc.mileageMil,
         doc.fuel, doc.transmission, doc.drive, doc.engineLiters, doc.engineToken, doc.powerHp, doc.price,
         doc.priceExVat, doc.segment, doc.location, doc.orgName, doc.url, doc.image, doc.publishedAt, meta.now,
         meta.sliceKey, meta.sweepId, changed ? 1 : 0, doc.id,
-      );
-      if (changed && doc.price != null) priceLog.run(doc.id, doc.price, meta.now);
-      if (changed) touched.push(doc.id);
+      ],
+    });
+    if (changed && doc.price != null) {
+      statements.push({ sql: "INSERT INTO price_history(listing_id, price, seen_at) VALUES(?, ?, ?)", args: [doc.id, doc.price, meta.now] });
     }
-    db.exec("COMMIT");
-  } catch (error) {
-    db.exec("ROLLBACK");
-    throw error;
+    if (changed) touched.push(doc.id);
   }
+  await db.batch(statements);
   return touched;
 }
 
-export function valueListings(db: Db, ids: string[], now = Date.now()): void {
-  for (const id of ids) valueOne(db, id, now);
+export async function valueListings(db: Db, ids: string[], now = Date.now()): Promise<void> {
+  for (const id of ids) await valueOne(db, id, now);
 }
 
-/** Värdera om när modellen fått nya annonser sedan förra försöket. */
-export function markStaleValuations(db: Db) {
-  db.prepare(
-    `UPDATE listings SET needs_value = 1
-     WHERE id IN (
-       SELECT l.id FROM listings l
-       JOIN (
-         SELECT make_key, model_key, COUNT(*) AS c, MAX(last_seen_at) AS touched
-         FROM listings WHERE status = 'active' GROUP BY make_key, model_key
-       ) g ON g.make_key = l.make_key AND g.model_key = l.model_key
-       WHERE l.status = 'active' AND l.needs_value = 0
-         AND l.unvalued_reason LIKE 'För få%'
-         AND g.c >= 3 AND g.touched > IFNULL(l.valued_at, 0)
-     )`,
-  ).run();
-}
-
-export function valuePending(db: Db, limit: number, now = Date.now()): number {
-  const rows = db
-    .prepare(
-      `SELECT id FROM listings WHERE status = 'active' AND needs_value = 1
-       ORDER BY published_at DESC LIMIT ?`,
-    )
-    .all(limit) as Array<{ id: string }>;
-  for (const row of rows) valueOne(db, row.id, now);
-  return rows.length;
-}
-
-export function recomputeStoredProfits(db: Db, now = Date.now()) {
-  const settings = getSettings(db);
-  const rows = db.prepare(`SELECT id, price, price_ex_vat, blended_value, published_at, p25, p75, comp_count,
-    mileage_mil, confidence, spread_pct, suspicious, unvalued_reason, costs_custom, haircut_override, tax_override,
-    cost_rekond, cost_reparationer, cost_transport, cost_garanti, cost_forsaljning, cost_ovrigt
-    FROM listings WHERE status = 'active' AND valued_at IS NOT NULL`).all() as Array<Record<string, any>>;
-  const update = db.prepare(`UPDATE listings SET expected_sale=?, net_profit=?, margin_pct=?, moms=?, risk=?,
-    haircut_used=?, tax_override=COALESCE(tax_override, NULL) WHERE id=?`);
-  db.exec("BEGIN");
-  try {
-    for (const row of rows) {
-      const profit = priceRow(row, settings, now);
-      update.run(profit.expectedSale, profit.netProfit, profit.marginPct, profit.moms, profit.risk, profit.haircut, row.id);
-    }
-    db.exec("COMMIT");
-  } catch (error) {
-    db.exec("ROLLBACK");
-    throw error;
+/** Bara modeller i den färdiga skivan, inte hela tabellen. */
+export async function revalueThinModels(db: Db, sweepId: number, sliceKey: string) {
+  const models = await db.all<{ make_key: string; model_key: string }>(
+    "SELECT DISTINCT make_key, model_key FROM listings WHERE last_sweep_id = ? AND slice_key = ?",
+    sweepId,
+    sliceKey,
+  );
+  for (const model of models) {
+    await db.run(
+      `UPDATE listings SET needs_value = 1
+       WHERE status = 'active' AND make_key = ? AND model_key = ? AND needs_value = 0
+         AND unvalued_reason LIKE 'För få%'`,
+      model.make_key,
+      model.model_key,
+    );
   }
 }
 
-function valueOne(db: Db, id: string, now: number) {
-  const row = db.prepare("SELECT * FROM listings WHERE id = ?").get(id) as Record<string, any> | undefined;
+export async function valuePending(db: Db, limit: number, now = Date.now()): Promise<number> {
+  const rows = await db.all<{ id: string }>(
+    `SELECT id FROM listings WHERE status = 'active' AND needs_value = 1
+     ORDER BY published_at DESC LIMIT ?`,
+    limit,
+  );
+  for (const row of rows) await valueOne(db, row.id, now);
+  return rows.length;
+}
+
+export async function recomputeStoredProfits(db: Db, now = Date.now()) {
+  const settings = await getSettings(db);
+  const rows = await db.all<Record<string, any>>(
+    `SELECT id, price, price_ex_vat, blended_value, published_at, p25, p75, comp_count,
+    mileage_mil, confidence, spread_pct, suspicious, unvalued_reason, costs_custom, haircut_override, tax_override,
+    cost_rekond, cost_reparationer, cost_transport, cost_garanti, cost_forsaljning, cost_ovrigt
+    FROM listings WHERE status = 'active' AND valued_at IS NOT NULL`,
+  );
+  const statements = rows.map((row) => {
+    const profit = priceRow(row, settings, now);
+    return {
+      sql: `UPDATE listings SET expected_sale=?, net_profit=?, margin_pct=?, moms=?, risk=?, haircut_used=? WHERE id=?`,
+      args: [profit.expectedSale, profit.netProfit, profit.marginPct, profit.moms, profit.risk, profit.haircut, row.id] as Array<string | number | null>,
+    };
+  });
+  await db.batch(statements);
+}
+
+async function valueOne(db: Db, id: string, now: number) {
+  const row = await db.get<Record<string, any>>("SELECT * FROM listings WHERE id = ?", id);
   if (!row || row.status !== "active") return;
-  const settings = getSettings(db);
+  const settings = await getSettings(db);
   const target = toComp(row);
   if (!target.makeKey || !target.modelKey) {
     writeValue(db, row, settings, now, {
@@ -142,20 +158,21 @@ function valueOne(db: Db, id: string, now: number) {
     return;
   }
   const pool = (
-    db
-      .prepare(
-        `SELECT * FROM listings WHERE status = 'active' AND make_key = ? AND model_key = ?
-         AND price >= 2500 AND year BETWEEN ? AND ? AND id != ?`,
-      )
-      .all(target.makeKey, target.modelKey, (target.year ?? 0) - 1, (target.year ?? 0) + 1, target.id) as Array<
-      Record<string, any>
-    >
+    await db.all<Record<string, any>>(
+      `SELECT * FROM listings WHERE status = 'active' AND make_key = ? AND model_key = ?
+       AND price >= 2500 AND year BETWEEN ? AND ? AND id != ?`,
+      target.makeKey,
+      target.modelKey,
+      (target.year ?? 0) - 1,
+      (target.year ?? 0) + 1,
+      target.id,
+    )
   ).map(toComp);
   const valued = valueAgainst(target, pool);
-  writeValue(db, row, settings, now, valued);
+  await writeValue(db, row, settings, now, valued);
 }
 
-function writeValue(
+async function writeValue(
   db: Db,
   row: Record<string, any>,
   settings: Settings,
@@ -201,12 +218,11 @@ function writeValue(
     settings,
     now,
   );
-  db.prepare(
+  await db.run(
     `UPDATE listings SET needs_value=0, valued_at=?, comp_count=?, comp_private=?, comp_dealer=?,
      blocket_value=?, private_median=?, dealer_median=?, p25=?, p75=?, mileage_slope=?, regression_used=?,
      blended_value=?, spread_pct=?, confidence=?, unvalued_reason=?, suspicious=?, expected_sale=?,
      net_profit=?, margin_pct=?, risk=?, moms=?, haircut_used=?, engine_note=? WHERE id=?`,
-  ).run(
     now,
     valued.compCount,
     valued.compPrivate,
@@ -301,113 +317,110 @@ function toComp(row: Record<string, any>): CompCar & { makeKey: string; modelKey
   };
 }
 
-export function applyFacts(db: Db, listingId: string, facts: PlateFacts) {
-  db.prepare(
+export async function applyFacts(db: Db, listingId: string, facts: PlateFacts) {
+  await db.run(
     `UPDATE listings SET facts_hp=?, facts_liters=?, facts_drive=?, facts_gearbox=?, facts_model=?, needs_value=1
      WHERE id=?`,
-  ).run(facts.hp, facts.liters, facts.drive, facts.gearbox, facts.model, listingId);
+    facts.hp, facts.liters, facts.drive, facts.gearbox, facts.model, listingId,
+  );
 }
 
-export function applyCarinfoValue(
+export async function applyCarinfoValue(
   db: Db,
   listingId: string,
   value: { company: number | null; privateBuy: number | null; accuracy: string | null },
 ) {
-  db.prepare(
+  await db.run(
     `UPDATE listings SET carinfo_company=?, carinfo_private=?, carinfo_accuracy=?, carinfo_at=?, needs_value=1 WHERE id=?`,
-  ).run(value.company, value.privateBuy, value.accuracy, Date.now(), listingId);
+    value.company, value.privateBuy, value.accuracy, Date.now(), listingId,
+  );
 }
 
-export function enqueueCarinfo(db: Db, listingId: string, regno: string, reason: "ondemand" | "candidate") {
-  const row = db.prepare("SELECT published_at, net_profit, origin FROM listings WHERE id = ?").get(listingId) as
-    | { published_at: number | null; net_profit: number | null; origin: string }
-    | undefined;
+export async function enqueueCarinfo(db: Db, listingId: string, regno: string, reason: "ondemand" | "candidate") {
+  const row = await db.get<{ published_at: number | null; net_profit: number | null; origin: string }>(
+    "SELECT published_at, net_profit, origin FROM listings WHERE id = ?",
+    listingId,
+  );
   if (!row) return;
-  const settings = getSettings(db);
+  const settings = await getSettings(db);
   if (reason === "candidate" && ((row.net_profit ?? -1) < settings.profitThreshold || row.origin !== "incremental")) {
     return;
   }
-  const cache = db.prepare("SELECT valued_at, facts_at FROM carinfo_cache WHERE regno = ?").get(regno) as
-    | { valued_at: number | null; facts_at: number | null }
-    | undefined;
+  const cache = await db.get<{ valued_at: number | null; facts_at: number | null }>(
+    "SELECT valued_at, facts_at FROM carinfo_cache WHERE regno = ?",
+    regno,
+  );
   const freshValue = cache?.valued_at && Date.now() - cache.valued_at < 21 * 86_400_000;
   if (freshValue && reason === "candidate") return;
-  db.prepare(
+  await db.run(
     `INSERT INTO carinfo_queue(regno, listing_id, reason, created_at, published_at)
      VALUES(?, ?, ?, ?, ?)
      ON CONFLICT(regno) DO UPDATE SET
        reason=CASE WHEN excluded.reason='ondemand' THEN 'ondemand' ELSE carinfo_queue.reason END,
        listing_id=excluded.listing_id`,
-  ).run(regno, listingId, reason, Date.now(), row.published_at ?? 0);
+    regno, listingId, reason, Date.now(), row.published_at ?? 0,
+  );
 }
 
-export function nextCarinfo(db: Db): { regno: string; listingId: string; reason: string } | null {
-  const row = db
-    .prepare(
-      `SELECT regno, listing_id, reason FROM carinfo_queue
-       ORDER BY CASE reason WHEN 'ondemand' THEN 0 ELSE 1 END, published_at DESC LIMIT 1`,
-    )
-    .get() as { regno: string; listing_id: string; reason: string } | undefined;
+export async function nextCarinfo(db: Db): Promise<{ regno: string; listingId: string; reason: string } | null> {
+  const row = await db.get<{ regno: string; listing_id: string; reason: string }>(
+    `SELECT regno, listing_id, reason FROM carinfo_queue
+     ORDER BY CASE reason WHEN 'ondemand' THEN 0 ELSE 1 END, published_at DESC LIMIT 1`,
+  );
   return row ? { regno: row.regno, listingId: row.listing_id, reason: row.reason } : null;
 }
 
-export function dropCarinfo(db: Db, regno: string) {
-  db.prepare("DELETE FROM carinfo_queue WHERE regno = ?").run(regno);
+export async function dropCarinfo(db: Db, regno: string) {
+  await db.run("DELETE FROM carinfo_queue WHERE regno = ?", regno);
 }
 
-export function notifyReady(db: Db, now = Date.now()): Array<Record<string, any>> {
-  const settings = getSettings(db);
+export async function notifyReady(db: Db, now = Date.now()): Promise<Array<Record<string, any>>> {
+  const settings = await getSettings(db);
   if (!settings.notifyEnabled) return [];
-  const since = Number(kvGet(db, "notify_after") ?? 0);
+  const since = Number((await kvGet(db, "notify_after")) ?? 0);
   if (!since) return [];
-  return db
-    .prepare(
-      `SELECT id, heading, net_profit, price, location FROM listings
-       WHERE status='active' AND notified_at IS NULL
-         AND unvalued_reason IS NULL AND net_profit >= ?
-         AND first_seen_at >= ?
-         AND (published_at IS NULL OR published_at >= ?)
-       ORDER BY published_at DESC LIMIT 20`,
-    )
-    .all(settings.profitThreshold, since, since - 15 * 60 * 1000) as Array<Record<string, any>>;
+  return db.all(
+    `SELECT id, heading, net_profit, price, location FROM listings
+     WHERE status='active' AND notified_at IS NULL
+       AND unvalued_reason IS NULL AND net_profit >= ?
+       AND first_seen_at >= ?
+       AND (published_at IS NULL OR published_at >= ?)
+     ORDER BY published_at DESC LIMIT 20`,
+    settings.profitThreshold, since, since - 15 * 60 * 1000,
+  );
 }
 
-export function markNotified(db: Db, id: string, now = Date.now()) {
-  db.prepare("UPDATE listings SET notified_at = ? WHERE id = ?").run(now, id);
+export async function markNotified(db: Db, id: string, now = Date.now()) {
+  await db.run("UPDATE listings SET notified_at = ? WHERE id = ?", now, id);
 }
 
-export function finishSweepRemovals(db: Db, sweepId: number, sweepStarted: number, now = Date.now()) {
-  db.prepare(
+export async function finishSweepRemovals(db: Db, sweepId: number, sweepStarted: number, now = Date.now()) {
+  await db.run(
     `UPDATE listings SET miss_count = miss_count + 1
      WHERE status = 'active' AND first_seen_at < ? AND (last_sweep_id IS NULL OR last_sweep_id != ?)`,
-  ).run(sweepStarted, sweepId);
-  const gone = db
-    .prepare(
-      `SELECT id, price, expected_sale, first_seen_at, segment, comp_count, confidence, published_at
-       FROM listings WHERE status = 'active' AND miss_count >= 3`,
-    )
-    .all() as Array<Record<string, any>>;
-  const mark = db.prepare("UPDATE listings SET status='gone', gone_at=? WHERE id=?");
-  const back = db.prepare(
-    `INSERT INTO backtests(listing_id, gone_at, last_price, estimate, abs_pct, signed_pct, days_listed, segment, comp_count, confidence)
-     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    sweepStarted, sweepId,
+  );
+  const gone = await db.all<Record<string, any>>(
+    `SELECT id, price, expected_sale, first_seen_at, segment, comp_count, confidence, published_at
+     FROM listings WHERE status = 'active' AND miss_count >= 3`,
   );
   for (const row of gone) {
-    mark.run(now, row.id);
+    await db.run("UPDATE listings SET status='gone', gone_at=? WHERE id=?", now, row.id);
     if (row.expected_sale && row.price) {
       const signed = ((row.expected_sale - row.price) / row.price) * 100;
       const days = row.published_at ? Math.max(0, Math.round((now - row.published_at) / 86_400_000)) : null;
-      back.run(row.id, now, row.price, row.expected_sale, Math.abs(signed), signed, days, row.segment, row.comp_count, row.confidence);
+      await db.run(
+        `INSERT INTO backtests(listing_id, gone_at, last_price, estimate, abs_pct, signed_pct, days_listed, segment, comp_count, confidence)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        row.id, now, row.price, row.expected_sale, Math.abs(signed), signed, days, row.segment, row.comp_count, row.confidence,
+      );
     }
   }
   return gone.length;
 }
 
-export function backtestSummary(db: Db) {
-  const rows = db.prepare("SELECT abs_pct, signed_pct FROM backtests").all() as Array<{
-    abs_pct: number;
-    signed_pct: number;
-  }>;
+export async function backtestSummary(db: Db) {
+  const rows = await db.all<{ abs_pct: number; signed_pct: number }>("SELECT abs_pct, signed_pct FROM backtests");
   if (!rows.length) return { n: 0, medianAbsPct: null, medianSignedPct: null };
   const abs = rows.map((row) => row.abs_pct).sort((a, b) => a - b);
   const signed = rows.map((row) => row.signed_pct).sort((a, b) => a - b);
@@ -416,22 +429,19 @@ export function backtestSummary(db: Db) {
   return { n: rows.length, medianAbsPct: mid(abs), medianSignedPct: mid(signed) };
 }
 
-export function delayStats(db: Db, now = Date.now()) {
-  const since = Number(kvGet(db, "notify_after") ?? 0);
-  const seen = db
-    .prepare(
-      `SELECT first_seen_at - published_at AS d FROM listings
-       WHERE origin = 'incremental' AND published_at IS NOT NULL
-         AND first_seen_at >= ? AND first_seen_at >= published_at
-         AND first_seen_at - published_at < 15 * 60 * 1000`,
-    )
-    .all(since || now) as Array<{ d: number }>;
-  const noted = db
-    .prepare(
-      `SELECT notified_at - published_at AS d FROM listings
-       WHERE notified_at IS NOT NULL AND published_at IS NOT NULL AND notified_at >= published_at`,
-    )
-    .all() as Array<{ d: number }>;
+export async function delayStats(db: Db, now = Date.now()) {
+  const since = Number((await kvGet(db, "notify_after")) ?? 0);
+  const seen = await db.all<{ d: number }>(
+    `SELECT first_seen_at - published_at AS d FROM listings
+     WHERE origin = 'incremental' AND published_at IS NOT NULL
+       AND first_seen_at >= ? AND first_seen_at >= published_at
+       AND first_seen_at - published_at < 15 * 60 * 1000`,
+    since || now,
+  );
+  const noted = await db.all<{ d: number }>(
+    `SELECT notified_at - published_at AS d FROM listings
+     WHERE notified_at IS NOT NULL AND published_at IS NOT NULL AND notified_at >= published_at`,
+  );
   return {
     seenSamples: seen.length,
     medianSeenMs: medianOf(seen.map((row) => row.d)),
@@ -447,7 +457,7 @@ function medianOf(values: number[]): number | null {
   return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
-export function listDeals(
+export async function listDeals(
   db: Db,
   query: {
     view: DealView;
@@ -464,7 +474,7 @@ export function listDeals(
     priceMax?: number;
   },
 ) {
-  const settings = getSettings(db);
+  const settings = await getSettings(db);
   const where: string[] = ["status = 'active'"];
   const args: Array<string | number> = [];
   if (query.view === "fynd") {
@@ -517,38 +527,40 @@ export function listDeals(
             ? "CASE WHEN risk IS NULL THEN 1 ELSE 0 END, risk ASC"
             : "CASE WHEN published_at IS NULL THEN 1 ELSE 0 END, published_at DESC";
   const sqlWhere = where.join(" AND ");
-  const total = (
-    db.prepare(`SELECT COUNT(*) AS n FROM listings WHERE ${sqlWhere}`).get(...args) as { n: number }
-  ).n;
-  const rows = db
-    .prepare(`SELECT * FROM listings WHERE ${sqlWhere} ORDER BY ${order}, id DESC LIMIT ? OFFSET ?`)
-    .all(...args, query.pageSize, (query.page - 1) * query.pageSize) as Array<Record<string, any>>;
+  const totalRow = await db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM listings WHERE ${sqlWhere}`, ...args);
+  const rows = await db.all<Record<string, any>>(
+    `SELECT * FROM listings WHERE ${sqlWhere} ORDER BY ${order}, id DESC LIMIT ? OFFSET ?`,
+    ...args,
+    query.pageSize,
+    (query.page - 1) * query.pageSize,
+  );
   return {
-    total,
+    total: totalRow?.n ?? 0,
     page: query.page,
     pageSize: query.pageSize,
     deals: rows.map((row) => toCard(row, settings.taxModel)),
   };
 }
 
-export function getDeal(db: Db, id: string): DealCard | null {
-  const row = db.prepare("SELECT * FROM listings WHERE id = ?").get(id) as Record<string, any> | undefined;
-  return row ? toCard(row, getSettings(db).taxModel) : null;
+export async function getDeal(db: Db, id: string): Promise<DealCard | null> {
+  const row = await db.get<Record<string, any>>("SELECT * FROM listings WHERE id = ?", id);
+  return row ? toCard(row, (await getSettings(db)).taxModel) : null;
 }
 
-export function compsFor(db: Db, id: string) {
-  const row = db.prepare("SELECT * FROM listings WHERE id = ?").get(id) as Record<string, any> | undefined;
+export async function compsFor(db: Db, id: string) {
+  const row = await db.get<Record<string, any>>("SELECT * FROM listings WHERE id = ?", id);
   if (!row) return null;
   const target = toComp(row);
   const pool = (
-    db
-      .prepare(
-        `SELECT * FROM listings WHERE status = 'active' AND make_key = ? AND model_key = ?
-         AND price >= 2500 AND year BETWEEN ? AND ? AND id != ?`,
-      )
-      .all(target.makeKey, target.modelKey, (target.year ?? 0) - 1, (target.year ?? 0) + 1, target.id) as Array<
-      Record<string, any>
-    >
+    await db.all<Record<string, any>>(
+      `SELECT * FROM listings WHERE status = 'active' AND make_key = ? AND model_key = ?
+       AND price >= 2500 AND year BETWEEN ? AND ? AND id != ?`,
+      target.makeKey,
+      target.modelKey,
+      (target.year ?? 0) - 1,
+      (target.year ?? 0) + 1,
+      target.id,
+    )
   ).map(toComp);
   const valued = valueAgainst(target, pool);
   return {
@@ -575,16 +587,15 @@ export function compsFor(db: Db, id: string) {
   };
 }
 
-export function updateDeal(
+export async function updateDeal(
   db: Db,
   id: string,
   patch: { costs?: Costs; taxModel?: TaxModel | null; haircutPct?: number | null },
 ) {
   if (patch.costs) {
-    db.prepare(
+    await db.run(
       `UPDATE listings SET costs_custom=1, cost_rekond=?, cost_reparationer=?, cost_transport=?,
        cost_garanti=?, cost_forsaljning=?, cost_ovrigt=? WHERE id=?`,
-    ).run(
       patch.costs.rekond,
       patch.costs.reparationer,
       patch.costs.transport,
@@ -595,12 +606,12 @@ export function updateDeal(
     );
   }
   if (patch.taxModel !== undefined) {
-    db.prepare("UPDATE listings SET tax_override=? WHERE id=?").run(patch.taxModel, id);
+    await db.run("UPDATE listings SET tax_override=? WHERE id=?", patch.taxModel, id);
   }
   if (patch.haircutPct !== undefined) {
-    db.prepare("UPDATE listings SET haircut_override=? WHERE id=?").run(patch.haircutPct, id);
+    await db.run("UPDATE listings SET haircut_override=? WHERE id=?", patch.haircutPct, id);
   }
-  valueOne(db, id, Date.now());
+  await valueOne(db, id, Date.now());
 }
 
 export function toCard(row: Record<string, any>, taxDefault: TaxModel): DealCard {
@@ -646,29 +657,45 @@ export function toCard(row: Record<string, any>, taxDefault: TaxModel): DealCard
   };
 }
 
-export function coverageSnapshot(db: Db) {
-  const active = (db.prepare("SELECT COUNT(*) AS n FROM listings WHERE status='active'").get() as { n: number }).n;
-  const valued = (
-    db
-      .prepare("SELECT COUNT(*) AS n FROM listings WHERE status='active' AND needs_value=0 AND unvalued_reason IS NULL")
-      .get() as { n: number }
-  ).n;
-  const waiting = (
-    db.prepare("SELECT COUNT(*) AS n FROM listings WHERE status='active' AND needs_value=1").get() as { n: number }
-  ).n;
-  const reasons = db
-    .prepare(
-      `SELECT COALESCE(unvalued_reason, 'Väntar på värdering') AS reason, COUNT(*) AS n
-       FROM listings WHERE status='active' AND (needs_value=1 OR unvalued_reason IS NOT NULL)
-       GROUP BY 1 ORDER BY n DESC`,
-    )
-    .all() as Array<{ reason: string; n: number }>;
-  const blocketTotal = Number(kvGet(db, "blocket_total") ?? 0) || null;
-  return { active, valued, waiting, unvalued: active - valued, reasons, blocketTotal };
+const STATS_TTL_MS = 60 * 60 * 1000;
+
+export async function coverageSnapshot(db: Db, force = false) {
+  const cachedAt = Number((await kvGet(db, "stats_at")) ?? 0);
+  const cached = await kvGet(db, "stats_json");
+  if (!force && cached && Date.now() - cachedAt < STATS_TTL_MS) {
+    return JSON.parse(cached) as {
+      active: number;
+      valued: number;
+      waiting: number;
+      unvalued: number;
+      reasons: Array<{ reason: string; n: number }>;
+      blocketTotal: number | null;
+    };
+  }
+  const active = (await db.get<{ n: number }>("SELECT COUNT(*) AS n FROM listings WHERE status='active'"))?.n ?? 0;
+  const valued =
+    (await db.get<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM listings WHERE status='active' AND needs_value=0 AND unvalued_reason IS NULL",
+    ))?.n ?? 0;
+  const waiting = (await db.get<{ n: number }>("SELECT COUNT(*) AS n FROM listings WHERE status='active' AND needs_value=1"))?.n ?? 0;
+  const reasons = await db.all<{ reason: string; n: number }>(
+    `SELECT COALESCE(unvalued_reason, 'Väntar på värdering') AS reason, COUNT(*) AS n
+     FROM listings WHERE status='active' AND (needs_value=1 OR unvalued_reason IS NOT NULL)
+     GROUP BY 1 ORDER BY n DESC`,
+  );
+  const blocketTotal = Number((await kvGet(db, "blocket_total")) ?? 0) || null;
+  const snapshot = { active, valued, waiting, unvalued: active - valued, reasons, blocketTotal };
+  await kvSet(db, "stats_json", JSON.stringify(snapshot));
+  await kvSet(db, "stats_at", String(Date.now()));
+  return snapshot;
 }
 
-export function knownIds(db: Db): Set<string> {
-  const rows = db.prepare("SELECT id FROM listings").all() as Array<{ id: string }>;
+export async function idsPresent(db: Db, ids: string[]): Promise<Set<string>> {
+  if (!ids.length) return new Set();
+  const rows = await db.all<{ id: string }>(
+    `SELECT id FROM listings WHERE id IN (${ids.map(() => "?").join(",")})`,
+    ...ids,
+  );
   return new Set(rows.map((row) => row.id));
 }
 
@@ -676,20 +703,20 @@ export function stockholmDate(now = Date.now()): string {
   return new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Stockholm" }).format(now);
 }
 
-export function quotaUsed(db: Db, kind: "val" | "plate", now = Date.now()): number {
-  return Number(kvGet(db, `ci_${kind}:${stockholmDate(now)}`) ?? 0);
+export async function quotaUsed(db: Db, kind: "val" | "plate", now = Date.now()): Promise<number> {
+  return Number((await kvGet(db, `ci_${kind}:${stockholmDate(now)}`)) ?? 0);
 }
 
-export function addQuota(db: Db, kind: "val" | "plate", now = Date.now()) {
+export async function addQuota(db: Db, kind: "val" | "plate", now = Date.now()) {
   const key = `ci_${kind}:${stockholmDate(now)}`;
-  kvSet(db, key, String(quotaUsed(db, kind, now) + 1));
+  await kvSet(db, key, String((await quotaUsed(db, kind, now)) + 1));
 }
 
-export function carinfoCache(db: Db, regno: string) {
-  return db.prepare("SELECT * FROM carinfo_cache WHERE regno = ?").get(regno) as Record<string, any> | undefined;
+export async function carinfoCache(db: Db, regno: string) {
+  return db.get<Record<string, any>>("SELECT * FROM carinfo_cache WHERE regno = ?", regno);
 }
 
-export function saveCarinfoCache(
+export async function saveCarinfoCache(
   db: Db,
   regno: string,
   patch: {
@@ -702,10 +729,10 @@ export function saveCarinfoCache(
     valued?: boolean;
   },
 ) {
-  const existing = carinfoCache(db, regno);
+  const existing = await carinfoCache(db, regno);
   const factsJson = patch.facts ? JSON.stringify(patch.facts) : (existing?.facts_json ?? null);
   const factsAt = patch.facts ? Date.now() : (existing?.facts_at ?? null);
-  db.prepare(
+  await db.run(
     `INSERT INTO carinfo_cache(regno, facts_json, facts_at, company, private, accuracy, similar_count, valued_at, error)
      VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(regno) DO UPDATE SET
@@ -717,7 +744,6 @@ export function saveCarinfoCache(
        similar_count=excluded.similar_count,
        valued_at=excluded.valued_at,
        error=excluded.error`,
-  ).run(
     regno,
     factsJson,
     factsAt,
@@ -730,60 +756,49 @@ export function saveCarinfoCache(
   );
 }
 
-export function syncAlerts(db: Db, alerts: Array<{ code: string; text: string }>, now = Date.now()) {
-  const open = db.prepare("SELECT id, code FROM alerts WHERE resolved_at IS NULL").all() as Array<{
-    id: number;
-    code: string;
-  }>;
+export async function syncAlerts(db: Db, alerts: Array<{ code: string; text: string }>, now = Date.now()) {
+  const open = await db.all<{ id: number; code: string }>("SELECT id, code FROM alerts WHERE resolved_at IS NULL");
   const next = new Set(alerts.map((alert) => alert.code));
   for (const row of open) {
-    if (!next.has(row.code)) db.prepare("UPDATE alerts SET resolved_at=? WHERE id=?").run(now, row.id);
+    if (!next.has(row.code)) await db.run("UPDATE alerts SET resolved_at=? WHERE id=?", now, row.id);
   }
   const have = new Set(open.map((row) => row.code));
   const fresh: Array<{ id: number; code: string; text: string }> = [];
   for (const alert of alerts) {
     if (have.has(alert.code)) continue;
-    const result = db
-      .prepare("INSERT INTO alerts(code, text, created_at, pushed) VALUES(?, ?, ?, 0)")
-      .run(alert.code, alert.text, now);
-    fresh.push({ id: Number(result.lastInsertRowid), code: alert.code, text: alert.text });
+    const result = await db.run("INSERT INTO alerts(code, text, created_at, pushed) VALUES(?, ?, ?, 0)", alert.code, alert.text, now);
+    fresh.push({ id: result.lastInsertRowid, code: alert.code, text: alert.text });
   }
   return fresh;
 }
 
-export function markAlertPushed(db: Db, id: number) {
-  db.prepare("UPDATE alerts SET pushed=1 WHERE id=?").run(id);
+export async function markAlertPushed(db: Db, id: number) {
+  await db.run("UPDATE alerts SET pushed=1 WHERE id=?", id);
 }
 
-export function openAlerts(db: Db) {
-  return db
-    .prepare("SELECT id, code, text, created_at FROM alerts WHERE resolved_at IS NULL ORDER BY created_at DESC")
-    .all();
+export async function openAlerts(db: Db) {
+  return db.all("SELECT id, code, text, created_at FROM alerts WHERE resolved_at IS NULL ORDER BY created_at DESC");
 }
 
-export function filterOptions(db: Db) {
-  const makes = db
-    .prepare(
-      `SELECT make, COUNT(*) AS n FROM listings WHERE status='active' AND make != ''
-       GROUP BY make ORDER BY n DESC LIMIT 80`,
-    )
-    .all() as Array<{ make: string; n: number }>;
-  const fuels = db
-    .prepare(
-      `SELECT fuel, COUNT(*) AS n FROM listings WHERE status='active' AND fuel IS NOT NULL
-       GROUP BY fuel ORDER BY n DESC`,
-    )
-    .all() as Array<{ fuel: string; n: number }>;
+export async function filterOptions(db: Db) {
+  const makes = await db.all<{ make: string; n: number }>(
+    `SELECT make, COUNT(*) AS n FROM listings WHERE status='active' AND make != ''
+     GROUP BY make ORDER BY n DESC LIMIT 80`,
+  );
+  const fuels = await db.all<{ fuel: string; n: number }>(
+    `SELECT fuel, COUNT(*) AS n FROM listings WHERE status='active' AND fuel IS NOT NULL
+     GROUP BY fuel ORDER BY n DESC`,
+  );
   return { makes, fuels };
 }
 
-export function dealCosts(
+export async function dealCosts(
   db: Db,
   id: string,
-): { costs: Costs; tax: TaxModel | null; haircut: number | null; custom: boolean } | null {
-  const row = db.prepare("SELECT * FROM listings WHERE id=?").get(id) as Record<string, any> | undefined;
+): Promise<{ costs: Costs; tax: TaxModel | null; haircut: number | null; custom: boolean } | null> {
+  const row = await db.get<Record<string, any>>("SELECT * FROM listings WHERE id=?", id);
   if (!row) return null;
-  const settings = getSettings(db);
+  const settings = await getSettings(db);
   return {
     costs: row.costs_custom
       ? {

@@ -1,30 +1,22 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
 import webpush from "web-push";
-import type { Db } from "./db.js";
+import { kvGet, kvSet, type Db } from "./db.js";
 
 type Keys = { publicKey: string; privateKey: string };
 
-export function loadVapid(dir: string, subject: string): Keys {
-  mkdirSync(dir, { recursive: true });
-  const file = join(dir, "vapid.json");
-  let keys: Keys;
-  if (existsSync(file)) keys = JSON.parse(readFileSync(file, "utf8")) as Keys;
-  else {
-    keys = webpush.generateVAPIDKeys();
-    writeFileSync(file, JSON.stringify(keys), { mode: 0o600 });
-  }
+/** Nycklarna sparas i databasen så push överlever omstart på en tom disk. */
+export async function loadVapid(db: Db, subject: string): Promise<Keys> {
+  const existing = await kvGet(db, "vapid");
+  const keys: Keys = existing ? (JSON.parse(existing) as Keys) : webpush.generateVAPIDKeys();
+  if (!existing) await kvSet(db, "vapid", JSON.stringify(keys));
   const vapidSubject = subject.startsWith("https://") ? subject : "mailto:owner@car-deal.local";
   webpush.setVapidDetails(vapidSubject, keys.publicKey, keys.privateKey);
   return keys;
 }
 
 export async function sendPush(db: Db, payload: { title: string; body: string; url?: string }) {
-  const subs = db.prepare("SELECT endpoint, p256dh, auth FROM push_subs").all() as Array<{
-    endpoint: string;
-    p256dh: string;
-    auth: string;
-  }>;
+  const subs = await db.all<{ endpoint: string; p256dh: string; auth: string }>(
+    "SELECT endpoint, p256dh, auth FROM push_subs",
+  );
   const body = JSON.stringify(payload);
   for (const sub of subs) {
     try {
@@ -35,7 +27,7 @@ export async function sendPush(db: Db, payload: { title: string; body: string; u
     } catch (error) {
       const status = (error as { statusCode?: number }).statusCode;
       if (status === 404 || status === 410) {
-        db.prepare("DELETE FROM push_subs WHERE endpoint = ?").run(sub.endpoint);
+        await db.run("DELETE FROM push_subs WHERE endpoint = ?", sub.endpoint);
       }
     }
   }

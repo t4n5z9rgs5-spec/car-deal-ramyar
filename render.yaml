@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: car-deal
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: CARDEAL_PASSWORD
+        sync: false
+      - key: PUBLIC_URL
+        sync: false
+      - key: CARINFO_USERNAME
+        sync: false
+      - key: CARINFO_PASSWORD
+        sync: false
+      - key: TURSO_DATABASE_URL
+        sync: false
+      - key: TURSO_AUTH_TOKEN
+        sync: false
+      - key: CARINFO_DAILY_QUOTA
+        value: "12"
+      - key: CARINFO_PLATE_QUOTA
+        value: "30"
+      - key: NODE_OPTIONS
+        value: --max-old-space-size=384

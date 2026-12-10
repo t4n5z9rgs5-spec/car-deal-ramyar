@@ -1,18 +1,12 @@
-import { mkdirSync } from "node:fs";
-import { dirname } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { DEFAULT_SETTINGS, type Settings } from "../shared/types.js";
+import { openSql, type Sql } from "./sql.js";
 
-export type Db = DatabaseSync;
+export type Db = Sql;
 
-export function openDatabase(file: string): Db {
-  if (file !== ":memory:") mkdirSync(dirname(file), { recursive: true });
-  const db = new DatabaseSync(file);
-  db.exec("PRAGMA busy_timeout = 5000");
-  if (file !== ":memory:") db.exec("PRAGMA journal_mode = WAL");
-  db.exec("PRAGMA foreign_keys = ON");
-  db.exec(SCHEMA);
-  return db;
+/** SQLite-fil lokalt, eller Turso när TURSO_DATABASE_URL är satt. */
+export async function openDatabase(file: string): Promise<Db> {
+  const remote = process.env.TURSO_DATABASE_URL;
+  return openSql(remote && file !== ":memory:" ? remote : file, SCHEMA);
 }
 
 const SCHEMA = `
@@ -188,19 +182,21 @@ CREATE INDEX IF NOT EXISTS ix_reason ON listings(status, unvalued_reason, publis
 CREATE INDEX IF NOT EXISTS ix_price_hist ON price_history(listing_id, seen_at);
 `;
 
-export function kvGet(db: Db, key: string): string | null {
-  const row = db.prepare("SELECT value FROM kv WHERE key = ?").get(key) as { value: string } | undefined;
+export async function kvGet(db: Db, key: string): Promise<string | null> {
+  const row = await db.get<{ value: string }>("SELECT value FROM kv WHERE key = ?", key);
   return row?.value ?? null;
 }
 
-export function kvSet(db: Db, key: string, value: string) {
-  db.prepare(
+export async function kvSet(db: Db, key: string, value: string) {
+  await db.run(
     "INSERT INTO kv(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-  ).run(key, value);
+    key,
+    value,
+  );
 }
 
-export function getSettings(db: Db): Settings {
-  const raw = kvGet(db, "settings");
+export async function getSettings(db: Db): Promise<Settings> {
+  const raw = await kvGet(db, "settings");
   if (!raw) return structuredClone(DEFAULT_SETTINGS);
   try {
     return { ...structuredClone(DEFAULT_SETTINGS), ...JSON.parse(raw) };
@@ -209,6 +205,6 @@ export function getSettings(db: Db): Settings {
   }
 }
 
-export function saveSettings(db: Db, settings: Settings) {
-  kvSet(db, "settings", JSON.stringify(settings));
+export async function saveSettings(db: Db, settings: Settings) {
+  await kvSet(db, "settings", JSON.stringify(settings));
 }

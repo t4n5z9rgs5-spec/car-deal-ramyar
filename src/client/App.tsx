@@ -1,9 +1,22 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { useScroll } from "framer-motion";
+const Showroom = lazy(() => import("./Showroom").then((mod) => ({ default: mod.Showroom })));
+
+type ShowMotion = { yaw: number; tilt: number; spin: boolean };
+
+function canShow3d(): boolean {
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return false;
+  const connection = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
+  if (connection?.saveData) return false;
+  const memory = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+  return !(memory != null && memory > 0 && memory < 4);
+}
 import type { Costs, DealCard, DealView, Settings, SortKey, TaxModel } from "../shared/types";
 import { DEFAULT_SETTINGS } from "../shared/types";
 import { ago, api, AuthError, confidenceLabel, fetchDeals, kr, num, type DealDetail, type DealList } from "./api";
 
 type Route =
+  | { name: "hem" }
   | { name: "list"; view: DealView }
   | { name: "detail"; id: string }
   | { name: "search" }
@@ -29,7 +42,7 @@ const emptyCosts: Costs = { rekond: 0, reparationer: 0, transport: 0, garanti: 0
 
 export function App() {
   const [authed, setAuthed] = useState<"loading" | "no" | "yes">("loading");
-  const [route, setRoute] = useState<Route>({ name: "list", view: "fynd" });
+  const [route, setRoute] = useState<Route>({ name: "hem" });
   const [status, setStatus] = useState<Status | null>(null);
 
   const boot = useCallback(async () => {
@@ -64,7 +77,7 @@ export function App() {
   return (
     <div className="app">
       <header className="top">
-        <button className="brand" onClick={() => setRoute({ name: "list", view: "fynd" })}>
+        <button className="brand" onClick={() => setRoute({ name: "hem" })}>
           <b>Car Deal</b>
           <span>Begagnat på Blocket</span>
         </button>
@@ -76,6 +89,7 @@ export function App() {
       </header>
       <main className="main">
         {status?.alerts[0] ? <div className="alert">{status.alerts[0].text}</div> : null}
+        {route.name === "hem" ? <Home onList={() => setRoute({ name: "list", view: "fynd" })} status={status} /> : null}
         {route.name === "list" ? (
           <List view={route.view} threshold={status?.threshold ?? 10000} onView={(view) => setRoute({ name: "list", view })} onOpen={(id) => setRoute({ name: "detail", id })} />
         ) : null}
@@ -85,11 +99,55 @@ export function App() {
         {route.name === "settings" ? <SettingsView onChanged={() => api<Status>("/api/status").then(setStatus)} /> : null}
       </main>
       <nav className="nav">
+        <button className={route.name === "hem" ? "active" : ""} onClick={() => setRoute({ name: "hem" })}>Hem</button>
         <button className={route.name === "list" ? "active" : ""} onClick={() => setRoute({ name: "list", view: "fynd" })}>Fynd</button>
         <button className={route.name === "search" ? "active" : ""} onClick={() => setRoute({ name: "search" })}>Sök</button>
         <button className={route.name === "status" ? "active" : ""} onClick={() => setRoute({ name: "status" })}>Täckning</button>
         <button className={route.name === "settings" ? "active" : ""} onClick={() => setRoute({ name: "settings" })}>Inställningar</button>
       </nav>
+    </div>
+  );
+}
+
+function Home({ onList, status }: { onList: () => void; status: Status | null }) {
+  const stage = useRef<HTMLDivElement>(null);
+  const motion = useRef<ShowMotion>({ yaw: 0, tilt: 0, spin: true });
+  const { scrollYProgress } = useScroll({ container: stage });
+  const [color, setColor] = useState("#d01212");
+  const [show3d, setShow3d] = useState(false);
+  useEffect(() => setShow3d(canShow3d()), []);
+  useEffect(() => scrollYProgress.on("change", (value) => {
+    motion.current.yaw = value * 1.35;
+    motion.current.spin = value < 0.08;
+  }), [scrollYProgress]);
+  return (
+    <div className="home-scroll" ref={stage}>
+      <div className="hero">
+        <div className="hero-stage" onPointerMove={(event) => {
+          const box = event.currentTarget.getBoundingClientRect();
+          motion.current.tilt = (event.clientX - box.left) / box.width - 0.5;
+        }}>
+          {show3d ? (
+            <Suspense fallback={<div className="poster"><span>CD</span></div>}>
+              <Showroom color={color} motion={motion} />
+            </Suspense>
+          ) : (
+            <div className="poster"><span>CD</span></div>
+          )}
+        </div>
+        <div className="hero-copy">
+          <p className="eyebrow">Showroom</p>
+          <h1>Nya<br />fynd</h1>
+          <p className="lead">{status?.coverage.blocketTotal ? `${num(status.coverage.active)} bilar inne av ${num(status.coverage.blocketTotal)} på Blocket.` : "Läser begagnade bilar på Blocket."}</p>
+          <div className="swatches" aria-label="Lack">
+            {["#111111", "#d7d7d7", "#d01212", "#1d4ed8"].map((swatch) => (
+              <button key={swatch} style={{ background: swatch }} aria-label={swatch} onClick={() => setColor(swatch)} />
+            ))}
+          </div>
+          <button className="primary" style={{ width: "auto", padding: "0 22px" }} onClick={onList}>Se bilarna</button>
+        </div>
+      </div>
+      <div className="home-pad" />
     </div>
   );
 }
@@ -203,10 +261,11 @@ function List({ view, threshold, onView, onOpen }: { view: DealView; threshold: 
 function Card({ deal, onOpen }: { deal: DealCard; onOpen: (id: string) => void }) {
   const profit = deal.netProfit;
   return (
-    <button className="card" onClick={() => onOpen(deal.id)}>
+    <button className={`card${deal.publishedAt && Date.now() - deal.publishedAt < 30 * 60_000 ? " new" : ""}`} onClick={() => onOpen(deal.id)}>
+      {deal.image ? <img className="photo" alt="" src={deal.image} referrerPolicy="no-referrer" /> : null}
       <div className="card-top">
         <span className="muted">{ago(deal.publishedAt)}</span>
-        <span className="muted">{deal.segment ?? "Okänd säljare"}{deal.location ? ` · ${deal.location}` : ""}</span>
+        <span>{deal.publishedAt && Date.now() - deal.publishedAt < 30 * 60_000 ? <span className="ny">NY</span> : null} {deal.segment ?? "Okänd säljare"}{deal.location ? ` · ${deal.location}` : ""}</span>
       </div>
       <h2>{deal.heading}</h2>
       <p className="meta">
@@ -286,7 +345,9 @@ function Detail({ id, onBack }: { id: string; onBack: () => void }) {
         <div className="grid-2">
           <div className="stat"><span>Jämförelser</span><b>{deal.compCount ?? 0}</b></div>
           <div className="stat"><span>Träffsäkerhet</span><b>{confidenceLabel(deal.confidence)}</b></div>
-          <div className="stat"><span>P25–P75</span><b>{deal.p25 != null ? `${num(Math.round(deal.p25 / 1000))}–${num(Math.round((deal.p75 ?? 0) / 1000))} tkr` : "–"}</b></div>
+          <div className="stat"><span>P25–P75</span><b>{deal.p25 != null ? `${num(Math.round(deal.p25 / 1000))}–${num(Math.round((deal.p75 ?? 0) / 1000))} tkr` : "–"}</b>
+            {deal.p25 != null && deal.p75 != null && deal.price ? <div className="range-bar"><i style={{ left: `${Math.min(96, Math.max(0, ((deal.price - deal.p25) / Math.max(1, deal.p75 - deal.p25)) * 100))}%` }} /></div> : null}
+          </div>
           <div className="stat"><span>Risk</span><b>{deal.risk ?? "–"}</b></div>
         </div>
         {data.comps ? (
