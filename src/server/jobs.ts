@@ -31,6 +31,7 @@ import { getSettings, kvGet, kvSet, type Db } from "./db.js";
 import { assessHealth } from "./health.js";
 import { dbStats } from "./sql-client.js";
 import { trainAndStore } from "./market-store.js";
+import { MARKET_CODE } from "./market.js";
 import { bootPlan, decidePage } from "./incremental.js";
 import { parseLookup } from "./lookup.js";
 export { parseLookup } from "./lookup.js";
@@ -253,11 +254,12 @@ async function marketMaintenance(db: Db): Promise<boolean> {
   if (Date.now() < marketCheckAt) return false;
   marketCheckAt = Date.now() + 5 * 60_000;
   const metaRaw = await kvGet(db, "market_meta");
-  const meta = metaRaw ? (JSON.parse(metaRaw) as { version: string; trainedAt: number; n: number }) : null;
+  const meta = metaRaw ? (JSON.parse(metaRaw) as { version: string; trainedAt: number; n: number; code?: number }) : null;
   const stats = await kvGet(db, "stats_json");
   const active = stats ? Number((JSON.parse(stats) as { active?: number }).active ?? 0) : 0;
   const age = meta ? Date.now() - meta.trainedAt : Infinity;
-  const due = !meta || age > MARKET_RETRAIN_MS || (active > meta.n * 1.3 && age > MARKET_GROWTH_MS);
+  // Ny modellform i koden (MARKET_CODE) tränas om direkt, så att gammal modell inte används med nya särdrag.
+  const due = !meta || (meta.code ?? 1) !== MARKET_CODE || age > MARKET_RETRAIN_MS || (active > meta.n * 1.3 && age > MARKET_GROWTH_MS);
   let version = meta?.version ?? null;
   if (due) {
     runtime.phase = "tränar marknadsmodellen";

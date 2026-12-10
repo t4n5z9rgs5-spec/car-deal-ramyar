@@ -3,7 +3,7 @@ import test from "node:test";
 import type { MappedListing } from "../src/server/blocket.js";
 import { compsFor, notifyReady, upsertListings, valueMany } from "../src/server/catalog.js";
 import { kvSet, openDatabase } from "../src/server/db.js";
-import { SUSPICIOUS_FLAG, deserializeModel, serializeModel, trainMarket, valueCar, type MarketInput } from "../src/server/market.js";
+import { OUTLIER_FLAG, SUSPICIOUS_FLAG, deserializeModel, fuelOf, prepareTraining, serializeModel, trainMarket, valueCar, type MarketInput } from "../src/server/market.js";
 import { calibrateSaleFactor, marketModel, resetMarketCache, storeModel } from "../src/server/market-store.js";
 
 const NOW = Date.UTC(2026, 11, 10);
@@ -115,4 +115,42 @@ test("med tränad modell: säkert fynd ger notis, ett osäkert fynd syns men ger
   const detail = await compsFor(db, "fynd", 80);
   assert.ok(detail?.market && detail.market.value > 0 && detail.market.lo < detail.market.value);
   assert.ok(detail!.comps.length >= 5 && detail!.comps[0].heading);
+});
+
+test("privatvärdet blir aldrig högre än handlarvärdet för samma bil", () => {
+  // Marknad där privata säljare begär 8 % mer än handlarna (vanligt för nästan nya bilar).
+  const data = synth(1500, 11).map((row) => (row.segment === "Privat" ? { ...row, price: Math.round(row.price! * 1.15) } : row));
+  const model = trainMarket(data, { refTime: NOW });
+  const target: MarketInput = { ...data[0], id: "cap", regno: "CAP1", year: 2024, mileageMil: 3000, segment: "Företag", price: 300_000 };
+  const v = valueCar(model, target, data.filter((row) => row.modelKey === target.modelKey));
+  assert.ok(v.value <= v.dealerValue, `privat ${v.value} > handlare ${v.dealerValue}`);
+});
+
+test("laddhybrid i rubriken räknas som laddhybrid även när drivmedlet säger hybrid", () => {
+  const row: MarketInput = { id: "x", makeKey: "ford", modelKey: "kuga", year: 2024, mileageMil: 4000, fuel: "Hybrid bensin", transmission: "Automat", drive: null, powerHp: 243, heading: "Ford Kuga", spec: "Titanium 2,5 Plugg-In Hybrid 243hk", segment: "Företag", price: 400_000 };
+  assert.equal(fuelOf(row), "plugin");
+  assert.equal(fuelOf({ ...row, spec: "Hybrid E85 AWD 190hk ST-Line" }), "hybrid");
+});
+
+test("ett pris långt under alla lika bilar blir osäkert, och ensamma bilar kräver lika bilar", () => {
+  const data = synth(1500, 13);
+  const model = trainMarket(data, { refTime: NOW });
+  const pool = data.filter((row) => row.modelKey === "v60");
+  const truth = 420_000 * 0.88 ** 4 * Math.exp(-0.18 * Math.log(1 + 6000 / 1000));
+  const cheap = valueCar(model, { ...pool[0], id: "o", regno: "OUT1", year: 2022, mileageMil: 6000, segment: "Företag", price: Math.round(truth * 0.6) }, pool);
+  assert.ok(cheap.flags.includes(OUTLIER_FLAG), cheap.flags.join(","));
+  assert.ok(cheap.confidence <= 65);
+  const good = valueCar(model, { ...pool[0], id: "o3", regno: "OUT3", year: 2022, mileageMil: 6000, segment: "Företag", price: Math.round(truth * 0.75) }, pool);
+  assert.ok(good.flags.includes(OUTLIER_FLAG) && good.confidence > 65, `ett riktigt fynd ska behålla säkerheten (${good.confidence})`);
+  // Utan backtestets eget pris (useAsk: false) påverkas inte värdet av annonsens pris.
+  const a = valueCar(model, { ...pool[0], id: "o2", regno: "OUT2", year: 2022, mileageMil: 6000, price: 100_000 }, pool, { useAsk: false });
+  const b = valueCar(model, { ...pool[0], id: "o2", regno: "OUT2", year: 2022, mileageMil: 6000, price: 300_000 }, pool, { useAsk: false });
+  assert.equal(a.value, b.value);
+});
+
+test("samma bil i flera annonser tränas en gång", () => {
+  const base = synth(10, 17);
+  const dup = base.map((row, i) => ({ ...row, id: `d${i}`, regno: null, location: "Annan ort" }));
+  const rows = prepareTraining([...base.map((row) => ({ ...row, regno: null })), ...dup]);
+  assert.equal(rows.length, 10);
 });

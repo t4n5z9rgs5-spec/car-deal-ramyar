@@ -40,6 +40,7 @@ export type Group = { n: number; a: number; age?: number; lm?: number; sigma?: n
 
 export type MarketModel = {
   version: string;
+  code?: number;
   trainedAt: number;
   refTime: number;
   n: number;
@@ -48,6 +49,8 @@ export type MarketModel = {
   saleFactor: number;
   saleFactorN: number;
   zInterval: number;
+  /** Intervallbredd per segment (handlare/privat x åldersgrupp), kalibrerad på bilar utanför träningen. */
+  zSeg?: Record<string, number>;
   adAgeRefDays: number;
   groups: Map<string, Group>;
 };
@@ -83,7 +86,11 @@ export const FEATURES = [
   "adAge", "dropped", "sthlm", "gbg", "malmo",
   "drag", "pano", "luft", "kamera", "skinn", "navi", "varmare", "hud", "ljud", "acc", "vinter",
   "sportpkt", "toppniva", "enAgare", "svensksald", "service", "defekt", "leasing", "veteran",
+  "nyBil", "demo", "lmLow",
 ] as const;
+
+/** Höjs när modellens form ändras, så att avläsningen tränar om direkt i stället för att använda en gammal modell. */
+export const MARKET_CODE = 2;
 
 const F = Object.fromEntries(FEATURES.map((name, index) => [name, index])) as Record<(typeof FEATURES)[number], number>;
 const DIM = FEATURES.length;
@@ -149,6 +156,27 @@ export function fuelCat(fuel: string | null | undefined): "bensin" | "diesel" | 
   return "annat";
 }
 
+const PLUGIN_TEXT = /plug.?in|plugg.?in|\bphev\b|laddhybrid|\brecharge\b|e-hybrid|\bgte\b|tfsi ?e\b|\b\d{2,3}e\b|\bx?drive\d{2}e\b|\b\d{3}h\+|\bp-hev/;
+const EV_TEXT = /\b(e-tron|ev\d?|bev|electric|elbil)\b/;
+
+/** Drivmedel med annonstexten som rättelse: "Hybrid bensin" + "Plug-in" i rubriken är en laddhybrid. */
+export function fuelOf(row: MarketInput): ReturnType<typeof fuelCat> {
+  const fc = fuelCat(row.fuel);
+  if (fc === "hybrid" || fc === "bensin" || fc == null) {
+    const t = text(row);
+    if (PLUGIN_TEXT.test(t)) return "plugin";
+    if (fc == null && EV_TEXT.test(t)) return "el";
+  }
+  return fc;
+}
+
+/** Ny eller nästan ny bil (lagerbil, demobil) säljs nära nypris och följer inte vanliga miltalskurvan. */
+export function isNewCar(row: MarketInput, age: number): boolean {
+  return row.mileageMil != null && row.mileageMil <= 300 && age <= 1.2;
+}
+
+const DEMO = /\bdemo|demobil|visningsbil|\butställningsbil|\bnybil\b|\bny bil\b|oregistrerad|lagerbil|\bfabriksny/;
+
 function text(row: MarketInput): string {
   return `${row.heading ?? ""} ${row.spec ?? ""}`.toLowerCase();
 }
@@ -168,7 +196,7 @@ export function bodyKey(row: MarketInput): string | null {
 }
 
 export function engineKey(row: MarketInput): string {
-  const fc = fuelCat(row.fuel) ?? "?";
+  const fc = fuelOf(row) ?? "?";
   const gear = /automat|sekventiell/i.test(row.transmission ?? "") ? "a" : /manuell/i.test(row.transmission ?? "") ? "m" : "?";
   let power = "?";
   if (row.powerHp) power = `h${Math.round(row.powerHp / 15) * 15}`;
@@ -199,6 +227,9 @@ export function ageOf(year: number, refTime: number): number {
   return Math.max(-0.5, ref - year);
 }
 
+const LOW_FLOOR_PER_YEAR = Number(ENV.MK_FLOOR ?? 1000);
+const LOW_FLOOR_MAX = Number(ENV.MK_FLOORMAX ?? 3000);
+
 export function lmOf(mil: number): number {
   return Math.log(1 + Math.max(0, mil) / 1000);
 }
@@ -214,13 +245,17 @@ export function featurize(row: MarketInput, refTime: number, hpMedian: number | 
   const x = new Array<number>(DIM).fill(0);
   const age = ageOf(row.year ?? 2010, refTime);
   const milImputed = row.mileageMil == null;
-  const lm = lmOf(milImputed ? imputeMil(age) : row.mileageMil!);
+  const rawMil = milImputed ? imputeMil(age) : row.mileageMil!;
+  // Golv på miltalet för begagnade bilar: under ungefär 400 mil per år planar priset ut, i stället för att
+  // klättra mot nypris längs den branta kurvan nära noll. Premien för låga miltal tas av lmLow.
+  const milFloor = isNewCar(row, age) ? 0 : Math.min(LOW_FLOOR_MAX, Math.max(0, age) * LOW_FLOOR_PER_YEAR);
+  const lm = lmOf(Math.max(rawMil, milFloor));
   x[F.intercept] = 1;
   x[F.age] = age;
   x[F.age2] = (age * age) / 10;
   x[F.lm] = lm;
   x[F.lmAge] = (lm * age) / 10;
-  const fc = fuelCat(row.fuel);
+  const fc = fuelOf(row);
   if (fc === "diesel") x[F.diesel] = 1;
   else if (fc === "el") x[F.el] = 1;
   else if (fc === "hybrid") x[F.hybrid] = 1;
@@ -246,6 +281,11 @@ export function featurize(row: MarketInput, refTime: number, hpMedian: number | 
   const t = text(row);
   for (const [name, re] of EQUIP) if (re.test(t)) x[F[name]] = 1;
   if (age >= 30) x[F.veteran] = 1;
+  if (isNewCar(row, age)) x[F.nyBil] = 1;
+  if (DEMO.test(t) && age <= 2) x[F.demo] = 1;
+  // Låga miltal för åldern: miltalskurvan är brant nära noll (nya bilar), så en två år gammal bil med
+  // 700 mil fick nästan nypris. lmLow mäter hur långt under ett normalt miltal bilen ligger, med egen vikt.
+  if (!milImputed && milFloor > rawMil) x[F.lmLow] = (milFloor - rawMil) / Math.max(1, milFloor);
   return { x, age, lm, milImputed };
 }
 
@@ -266,6 +306,22 @@ export function usable(row: MarketInput): boolean {
   return Boolean(
     row.makeKey && row.modelKey && row.year && row.year >= 1950 && row.price && row.price >= 5000 && row.price <= 6_000_000,
   );
+}
+
+/**
+ * Samma bil i flera annonser (kedjor som lägger upp bilen på varje ort, omlistningar) räknas en gång,
+ * annars väger den flera gånger i modellen och blir sin egen "jämförelse".
+ */
+export function prepareTraining(rows: MarketInput[]): MarketInput[] {
+  const seen = new Map<string, MarketInput>();
+  for (const row of rows) {
+    const key = row.regno
+      ? `r:${row.regno}`
+      : `${row.makeKey}|${row.modelKey}|${row.year}|${row.mileageMil ?? (row.spec ?? "").toLowerCase()}|${row.price}|${row.fuel}`;
+    const prev = seen.get(key);
+    if (!prev || (row.firstSeenAt ?? 0) > (prev.firstSeenAt ?? 0)) seen.set(key, row);
+  }
+  return [...seen.values()];
 }
 
 // ---------- linjär algebra ----------
@@ -487,6 +543,7 @@ export function trainMarket(rows: MarketInput[], options: TrainOptions = {}): Ma
 
   return {
     version: `${refTime.toString(36)}-${data.length}`,
+    code: MARKET_CODE,
     trainedAt: Date.now(),
     refTime,
     n: data.length,
@@ -518,7 +575,7 @@ export function predictLog(model: MarketModel, row: MarketInput, over: Overrides
   const mk = model.groups.get(keys.mk);
   const f = featurize(row, model.refTime, md?.hp, over);
   let s = 0;
-  for (let i = 0; i < f.x.length; i++) s += f.x[i] * model.beta[i];
+  for (let i = 0; i < f.x.length; i++) s += f.x[i] * (model.beta[i] ?? 0);
   if (mk) s += mk.a + (mk.age ?? 0) * (f.age - AGE_C) + (mk.lm ?? 0) * (f.lm - LM_C);
   if (md) s += md.a + (md.age ?? 0) * (f.age - AGE_C) + (md.lm ?? 0) * (f.lm - LM_C);
   let nDeep = 0;
@@ -574,7 +631,48 @@ function info(model: MarketModel, car: MarketInput): Info {
  * Värderar en bil som privatsåld, med intervall och säkerhet.
  * pool: andra bilar av samma modell (utan bilen själv). De blir "liknande bilar" och ger en lokal korrigering.
  */
-export function valueCar(model: MarketModel, target: MarketInput, pool: MarketInput[]): MarketValue {
+export type ValueOptions = { useAsk?: boolean };
+
+/** Den z som säkerhetsskalan byggdes för (helhetens kalibrerade z före segmenten). */
+const Z_REF = Number(ENV.MK_ZREF ?? 1.46);
+
+export const FEW_CLOSE_FLAG = "få riktigt lika bilar att jämföra med";
+export const OUTLIER_FLAG = "priset ligger ovanligt långt under liknande bilar (kontrollera generation, skick och historik)";
+export const MIXED_FLAG = "blandad modellgrupp (\"Övriga\")";
+const MIXED_MODEL = /^(ovriga|övriga|other|others|annan|andra)$/;
+
+/** Segment för intervallkalibrering: handlare/privat och åldersgrupp. */
+export function segKey(row: MarketInput, refTime: number): string {
+  const age = ageOf(row.year ?? 2010, refTime);
+  const band = age < 3 ? 0 : age < 10 ? 1 : age < 20 ? 2 : 3;
+  return `${row.segment === "Företag" ? "d" : "p"}${band}`;
+}
+
+/** z per segment så att ungefär 80 % av utfallen hamnar inom intervallet; för få bilar ger helhetens z. */
+export function calibrateZ(rows: Array<{ row: MarketInput; price: number; value: number; lo: number; hi: number }>, refTime: number, target = 0.8): Record<string, number> {
+  const ratio = (r: { price: number; value: number; hi: number }) => Math.abs(Math.log(r.price / r.value)) / (Math.log(r.hi / r.value) / 1.28);
+  const ok = rows.filter((r) => r.hi > r.value && r.value > 0 && r.price > 0);
+  const q = (list: number[]) => {
+    const s = [...list].sort((a, b) => a - b);
+    return Math.min(3, Math.max(0.9, s[Math.floor(s.length * target)]));
+  };
+  const all = ok.map(ratio);
+  const out: Record<string, number> = { all: all.length >= 50 ? q(all) : 1.28 };
+  const by = new Map<string, number[]>();
+  for (const r of ok) {
+    const k = segKey(r.row, refTime);
+    (by.get(k) ?? by.set(k, []).get(k)!).push(ratio(r));
+  }
+  for (const [k, list] of by) {
+    // Krympt mot helheten när segmentet är litet.
+    const own = list.length >= 20 ? q(list) : out.all;
+    out[k] = (list.length * own + 60 * out.all) / (list.length + 60);
+  }
+  return out;
+}
+
+export function valueCar(model: MarketModel, target: MarketInput, pool: MarketInput[], options: ValueOptions = {}): MarketValue {
+  const useAsk = options.useAsk ?? true;
   const base = predictLog(model, target, { dealer: false, adAgeDays: model.adAgeRefDays, dropped: false });
   const dealerLog = predictLog(model, target, { dealer: true, adAgeDays: model.adAgeRefDays, dropped: false }).logPrice;
   const flags: string[] = [];
@@ -583,6 +681,8 @@ export function valueCar(model: MarketModel, target: MarketInput, pool: MarketIn
   const weights: number[] = [];
   const tEngine = engineKey(target);
   const tTrim = trimKey(target);
+  // Riktigt lika bilar: samma motorvariant, högst ett års skillnad och liknande miltal.
+  let closeN = 0;
   for (const car of pool) {
     if (car.id === target.id || !usable(car)) continue;
     if (target.regno && car.regno && car.regno === target.regno) continue;
@@ -595,6 +695,7 @@ export function valueCar(model: MarketModel, target: MarketInput, pool: MarketIn
     const cMil = car.mileageMil ?? imputeMil(own.age);
     const dl = lmOf(cMil) - lmOf(tMil);
     let w = Math.exp(-((dy / TUNE.ky) ** 2) - (dl / TUNE.kl) ** 2);
+    if (own.engine === tEngine && dy <= 1 && Math.abs(dl) <= 0.6) closeN++;
     if (own.engine === tEngine) w *= 1.8;
     if (tTrim && own.trim === tTrim) w *= 1.3;
     if (own.sold) w *= 2;
@@ -636,9 +737,13 @@ export function valueCar(model: MarketModel, target: MarketInput, pool: MarketIn
   const classic = near.length >= 3 ? valueAgainst(toCompCar(target, target.price ?? 0), near) : null;
   const classicValue = classic && (!classic.reason || classic.reason === "Misstänkt lågt pris") && classic.blocketValue && Number.isFinite(classic.blocketValue) && classic.blocketValue > 0 ? classic.blocketValue : null;
   const wClassic = classicValue == null ? 0 : classic!.compCount >= 8 ? 0.5 : classic!.compCount >= 5 ? 0.35 : 0.2;
-  const logValue = classicValue == null ? modelLog : (1 - wClassic) * modelLog + wClassic * Math.log(classicValue);
+  let logValue = classicValue == null ? modelLog : (1 - wClassic) * modelLog + wClassic * Math.log(classicValue);
   const disagreement = classicValue == null ? 0 : Math.abs(modelLog - Math.log(classicValue));
-  const value = Math.exp(logValue) * model.saleFactor;
+  // Privat försäljning ger inte mer än vad handlare tar för samma bil: när privatannonserna för en
+  // modell ligger över handlarnas (vanligt för nästan nya bilar, där privata säljare begär för mycket)
+  // värderas bilen till handlarnivån.
+  const dealerGap = dealerLog - base.logPrice;
+  if (dealerGap < 0) logValue += dealerGap;
   // Osäkerhet: modellens spridning, mindre när många mycket lika bilar finns och stämmer överens.
   const sigmaModel = base.sigma;
   const nEff = Math.max(base.nDeep, W);
@@ -658,6 +763,11 @@ export function valueCar(model: MarketModel, target: MarketInput, pool: MarketIn
     sigmaPred = Math.max(sigmaPred, 0.2);
     flags.push("få bilar av modellen");
   }
+  if (MIXED_MODEL.test(target.modelKey ?? "")) {
+    // "Övriga" blandar helt olika fordon (skåpbilar, husbilar, sportbilar) under ett namn.
+    sigmaPred = Math.max(sigmaPred, 0.25);
+    flags.push(MIXED_FLAG);
+  }
   const t = text(target);
   if (EQUIP.find(([n]) => n === "defekt")![1].test(t)) flags.push("annonsen nämner fel eller skada");
   if (EQUIP.find(([n]) => n === "leasing")![1].test(t)) flags.push("leasing eller övertagande");
@@ -665,18 +775,47 @@ export function valueCar(model: MarketModel, target: MarketInput, pool: MarketIn
   if (/k\s?ö\s?p\s?e\s?s|\bkopes\b|byte mot/i.test(t)) flags.push("köpes eller byte");
   if (/exportnetto|exportpris|\bnetto\b|exkl\.?\s?moms|\bex\.?\s?moms|utan moms|export price/i.test(t)) flags.push(NET_FLAG);
   if (target.price != null && target.price < 0.4 * Math.exp(logValue) * model.saleFactor) flags.push(SUSPICIOUS_FLAG);
-  const z = model.zInterval;
-  let confidence = Math.round(100 * (1 - sigmaPred / 0.3));
+  // Tunt underlag: få bilar av modellen eller nästan inga riktigt lika bilar. Då dras värdet mot
+  // annonsens eget pris (säljaren vet saker om bilen som vi inte ser), hårdare ju osäkrare vi är.
+  const thin = base.nModel < 5 || closeN < 2 || MIXED_MODEL.test(target.modelKey ?? "");
+  if (useAsk && thin && target.price != null && target.price > 0) {
+    const sa = 0.15;
+    const wv = 1 / (sigmaPred * sigmaPred);
+    const wp = 1 / (sa * sa);
+    logValue = (wv * logValue + wp * Math.log(target.price / model.saleFactor)) / (wv + wp);
+  }
+  const value = Math.exp(logValue) * model.saleFactor;
+  const seg = segKey(target, model.refTime);
+  const z = model.zSeg?.[seg] ?? model.zInterval;
+  // Säkerheten följer det kalibrerade intervallet: segment där utfallen sprider mer får lägre säkerhet
+  // (aldrig högre, så att säkerhetsskalan inte blir mer generös än den backtestades för).
+  const sigmaConf = sigmaPred * Math.max(1, z / Z_REF);
+  let confidence = Math.round(100 * (1 - sigmaConf / 0.3));
   if (flags.some((f) => HARD_FLAGS.has(f))) confidence = Math.min(confidence, 20);
   if (base.age >= 30) confidence = Math.min(confidence, 35);
   if (resid.length < 3) confidence -= 10;
+  // Kräver riktigt lika bilar innan vi påstår att bilen är värd klart mer än priset.
+  if (closeN === 0) confidence = Math.min(confidence, 55);
+  if (useAsk && target.price != null && value > target.price * 1.1 && closeN < 3) {
+    confidence = Math.min(confidence, 60);
+    flags.push(FEW_CLOSE_FLAG);
+  }
+  // För bra för att vara sant: mer än tre standardavvikelser och 20 % under värdet händer sällan av en
+  // slump; ofta är det fel generation, en dold skada eller ett felskrivet pris. Det visas som en varning.
+  // Först när priset är under två tredjedelar av värdet och fyra standardavvikelser bort sänks säkerheten,
+  // så att riktiga fynd fortfarande ger notis.
+  if (useAsk && target.price != null && target.price > 0) {
+    const gap = Math.log(value / target.price);
+    if (gap > 0.2 && gap > 3 * sigmaPred) flags.push(OUTLIER_FLAG);
+    if (gap > 0.4 && gap > 4 * sigmaPred) confidence = Math.min(confidence, 65);
+  }
   confidence = Math.max(0, Math.min(97, confidence));
   comps.sort((a, b) => b.weight - a.weight);
   return {
     value: Math.round(value),
     lo: Math.round(value * Math.exp(-z * sigmaPred)),
     hi: Math.round(value * Math.exp(z * sigmaPred)),
-    dealerValue: Math.round(Math.exp(dealerLog - base.logPrice + logValue) * model.saleFactor),
+    dealerValue: Math.round(Math.exp(Math.max(0, dealerGap) + logValue) * model.saleFactor),
     confidence,
     sigma: sigmaPred,
     level: base.level,

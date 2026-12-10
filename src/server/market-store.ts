@@ -1,10 +1,13 @@
 import type { Db } from "./kv.js";
 import { kvGet, kvSet } from "./kv.js";
 import {
+  calibrateZ,
   deserializeModel,
+  prepareTraining,
   serializeModel,
   trainMarket,
   usable,
+  segKey,
   valueCar,
   type MarketInput,
   type MarketModel,
@@ -177,7 +180,7 @@ export type TrainSummary = {
 export async function trainAndStore(db: Db, now = Date.now()): Promise<TrainSummary | null> {
   const started = Date.now();
   const rows = await loadTrainingRows(db, now);
-  const data = rows.filter(usable);
+  const data = prepareTraining(rows.filter(usable));
   if (data.length < 500) return null;
 
   // 1) Kontroll på 10 % som modellen inte ser: felmått och intervallbredd.
@@ -185,19 +188,26 @@ export async function trainAndStore(db: Db, now = Date.now()): Promise<TrainSumm
   const hold = data.filter((row) => hashFold(row.regno || row.id) === 0 && row.status === "active").slice(0, 4000);
   const probe = trainMarket(train, { refTime: now, passes: 2 });
   const pools = byModel(train);
-  const checks: Array<{ price: number; value: number; lo: number; hi: number }> = [];
+  const checks: Array<{ row: MarketInput; price: number; value: number; lo: number; hi: number }> = [];
   for (const row of hold) {
-    const v = valueCar(probe, row, pools.get(`${row.makeKey}|${row.modelKey}`) ?? []);
+    // Utan annonsens eget pris i värderingen, annars mäter kontrollen sig själv.
+    const v = valueCar(probe, row, pools.get(`${row.makeKey}|${row.modelKey}`) ?? [], { useAsk: false });
     // Jämför med annonsens egen säljartyp: räkna om värdet till handlarnivå för handlarannonser.
     const scale = row.segment === "Företag" && v.value > 0 ? v.dealerValue / v.value : 1;
-    checks.push({ price: row.price!, value: v.value * scale, lo: v.lo * scale, hi: v.hi * scale });
+    checks.push({ row, price: row.price!, value: v.value * scale, lo: v.lo * scale, hi: v.hi * scale });
   }
   const zInterval = calibrateInterval(checks, 0.8);
   const apes = checks.map((c) => Math.abs(c.value - c.price) / c.price).sort((a, b) => a - b);
+  // Täckningen mäts ärligt: intervallen per segment kalibreras på ena halvan och mäts på den andra.
+  const calHalf = checks.filter((_, i) => i % 2 === 0);
+  const testHalf = checks.filter((_, i) => i % 2 === 1);
+  const zProbe = calibrateZ(calHalf, now);
+  const covered = testHalf.filter((c) => insideSeg(c, zProbe[segKey(c.row, now)] ?? zProbe.all)).length;
 
   // 2) Slutlig modell på allt.
   const model = trainMarket(data, { refTime: now });
   model.zInterval = zInterval;
+  model.zSeg = calibrateZ(checks, now);
 
   // 3) Car.info-kalibrering med de värderingar som redan finns. Inga nya uppslag.
   const ci = await db.all<{ regno: string; private: number | null; company: number | null }>(
@@ -224,7 +234,7 @@ export async function trainAndStore(db: Db, now = Date.now()): Promise<TrainSumm
     groups: model.groups.size,
     holdoutN: checks.length,
     holdoutMdape: apes.length ? apes[Math.floor(apes.length / 2)] * 100 : null,
-    holdoutCoverage: checks.length ? (checks.filter((c) => inside(c, zInterval)).length / checks.length) * 100 : null,
+    holdoutCoverage: testHalf.length ? (covered / testHalf.length) * 100 : null,
     zInterval,
     saleFactor: cal.factor,
     carinfoN: cal.n,
@@ -254,7 +264,7 @@ export async function storeModel(db: Db, model: MarketModel) {
   st.checkedAt = Date.now();
 }
 
-function inside(c: { price: number; value: number; lo: number; hi: number }, z: number): boolean {
+function insideSeg(c: { price: number; value: number; lo: number; hi: number }, z: number): boolean {
   const sigma = Math.log(c.hi / c.value) / 1.28;
   return Math.abs(Math.log(c.price / c.value)) <= z * sigma;
 }
