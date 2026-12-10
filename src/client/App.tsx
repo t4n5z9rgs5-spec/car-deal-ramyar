@@ -11,14 +11,16 @@ function canShow3d(): boolean {
   const memory = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
   return !(memory != null && memory > 0 && memory < 4);
 }
-import type { Costs, DealCard, DealView, Settings, SortKey, TaxModel } from "../shared/types";
+import type { Costs, DealCard, Settings, TaxModel } from "../shared/types";
 import { DEFAULT_SETTINGS } from "../shared/types";
-import { ago, api, AuthError, confidenceLabel, fetchDeals, kr, num, type DealDetail, type DealList, type MarketInfo } from "./api";
+import { ago, api, AuthError, confidenceLabel, kr, num, setFavorite, type DealDetail, type MarketInfo } from "./api";
+import { DealsList, FavoritesView, Heart, sureDeal } from "./Deals";
 
 type Route =
   | { name: "hem" }
-  | { name: "list"; view: DealView }
-  | { name: "detail"; id: string }
+  | { name: "list" }
+  | { name: "favorites" }
+  | { name: "detail"; id: string; from?: "list" | "favorites" }
   | { name: "search" }
   | { name: "status" }
   | { name: "settings" };
@@ -42,8 +44,20 @@ const emptyCosts: Costs = { rekond: 0, reparationer: 0, transport: 0, garanti: 0
 
 export function App() {
   const [authed, setAuthed] = useState<"loading" | "no" | "yes">("loading");
-  const [route, setRoute] = useState<Route>({ name: "hem" });
+  const [route, setRouteRaw] = useState<Route>({ name: "hem" });
   const [status, setStatus] = useState<Status | null>(null);
+  const [listSeen, setListSeen] = useState(false);
+  const mainRef = useRef<HTMLElement>(null);
+  const scrollMemo = useRef<Record<string, number>>({});
+  // Kom ihåg var du var i listan, så att du hamnar på samma plats när du kommer tillbaka från en bil.
+  const setRoute = useCallback((next: Route) => {
+    if (mainRef.current) scrollMemo.current[route.name] = mainRef.current.scrollTop;
+    setRouteRaw(next);
+  }, [route.name]);
+  useEffect(() => {
+    if (route.name === "list" || (route.name === "detail" && route.from === "list")) setListSeen(true);
+    if (mainRef.current) mainRef.current.scrollTop = route.name === "detail" ? 0 : scrollMemo.current[route.name] ?? 0;
+  }, [route]);
 
   const boot = useCallback(async () => {
     try {
@@ -87,20 +101,25 @@ export function App() {
             : status?.runtime.phase ?? "läser in"}
         </button>
       </header>
-      <main className="main">
+      <main className="main" ref={mainRef}>
         {status?.alerts[0] ? <div className="alert">{status.alerts[0].text}</div> : null}
-        {route.name === "hem" ? <Home onList={() => setRoute({ name: "list", view: "fynd" })} status={status} /> : null}
-        {route.name === "list" ? (
-          <List view={route.view} threshold={status?.threshold ?? 10000} onView={(view) => setRoute({ name: "list", view })} onOpen={(id) => setRoute({ name: "detail", id })} />
+        {route.name === "hem" ? <Home onList={() => setRoute({ name: "list" })} status={status} /> : null}
+        {listSeen ? (
+          // Listan hålls kvar i minnet när du öppnar en bil, så att filter, sidor och scrollplats finns kvar när du går tillbaka.
+          <div hidden={route.name !== "list"}>
+            <DealsList threshold={status?.threshold ?? 10000} onOpen={(id) => setRoute({ name: "detail", id, from: "list" })} />
+          </div>
         ) : null}
-        {route.name === "detail" ? <Detail id={route.id} onBack={() => setRoute({ name: "list", view: "fynd" })} /> : null}
+        {route.name === "favorites" ? <FavoritesView onOpen={(id) => setRoute({ name: "detail", id, from: "favorites" })} /> : null}
+        {route.name === "detail" ? <Detail key={route.id} id={route.id} onBack={() => setRoute({ name: route.from ?? "list" } as Route)} /> : null}
         {route.name === "search" ? <Search onOpen={(id) => setRoute({ name: "detail", id })} /> : null}
         {route.name === "status" && status ? <StatusView status={status} /> : null}
         {route.name === "settings" ? <SettingsView onChanged={() => api<Status>("/api/status").then(setStatus)} /> : null}
       </main>
       <nav className="nav">
         <button className={route.name === "hem" ? "active" : ""} onClick={() => setRoute({ name: "hem" })}>Hem</button>
-        <button className={route.name === "list" ? "active" : ""} onClick={() => setRoute({ name: "list", view: "fynd" })}>Fynd</button>
+        <button className={route.name === "list" ? "active" : ""} onClick={() => setRoute({ name: "list" })}>Fynd</button>
+        <button className={route.name === "favorites" ? "active" : ""} onClick={() => setRoute({ name: "favorites" })}>Favoriter</button>
         <button className={route.name === "search" ? "active" : ""} onClick={() => setRoute({ name: "search" })}>Sök</button>
         <button className={route.name === "status" ? "active" : ""} onClick={() => setRoute({ name: "status" })}>Täckning</button>
         <button className={route.name === "settings" ? "active" : ""} onClick={() => setRoute({ name: "settings" })}>Inställningar</button>
@@ -184,118 +203,6 @@ function Login({ onOk }: { onOk: () => void }) {
   );
 }
 
-function List({ view, threshold, onView, onOpen }: { view: DealView; threshold: number; onView: (view: DealView) => void; onOpen: (id: string) => void }) {
-  const [sort, setSort] = useState<SortKey>(view === "fynd" ? "newest" : "newest");
-  const [page, setPage] = useState(1);
-  const [q, setQ] = useState("");
-  const [make, setMake] = useState("");
-  const [segment, setSegment] = useState("");
-  const [makes, setMakes] = useState<Array<{ make: string; n: number }>>([]);
-  const [data, setData] = useState<DealList | null>(null);
-  const [error, setError] = useState("");
-
-  useEffect(() => {
-    api<{ makes: Array<{ make: string; n: number }> }>("/api/filters").then((result) => setMakes(result.makes)).catch(() => undefined);
-  }, []);
-
-  useEffect(() => {
-    let stop = false;
-    setError("");
-    fetchDeals({ view, sort, page, q, make, segment })
-      .then((result) => { if (!stop) setData(result); })
-      .catch((reason: unknown) => { if (!stop) setError(reason instanceof Error ? reason.message : "Kunde inte hämta listan"); });
-    return () => { stop = true; };
-  }, [view, sort, page, q, make, segment]);
-
-  const pages = Math.max(1, Math.ceil((data?.total ?? 0) / 20));
-  return (
-    <section>
-      <div className="segments">
-        <button className={view === "fynd" ? "active" : ""} onClick={() => { onView("fynd"); setPage(1); }}>Fynd</button>
-        <button className={view === "osakra" ? "active" : ""} onClick={() => { onView("osakra"); setPage(1); }}>Osäkra</button>
-        <button className={view === "unvalued" ? "active" : ""} onClick={() => { onView("unvalued"); setPage(1); }}>Ej värderade</button>
-        <button className={view === "all" ? "active" : ""} onClick={() => { onView("all"); setPage(1); }}>Alla</button>
-      </div>
-      <p className="note">
-        {view === "fynd"
-          ? `Säkra fynd: minst ${kr(threshold)} i vinst och hög säkerhet i värderingen. Tröskeln ändras under Inställningar. Inget döljs, de osäkra ligger under Osäkra.`
-          : view === "osakra"
-            ? `Bilar som verkar ge minst ${kr(threshold)} men där värderingen inte är tillräckligt säker (leasing, fel, få jämförelser eller gammal värdering). Titta själv innan du litar på dem.`
-          : view === "unvalued"
-            ? "Bilar som inte fått ett pris, med orsaken kvar. Ingen tas bort i tysthet."
-            : "Alla begagnade annonser som ligger i lagret just nu."}
-      </p>
-      <div className="filters">
-        <input className="wide" placeholder="Sök märke, modell eller regnr" value={q} onChange={(event) => { setQ(event.target.value); setPage(1); }} />
-        <select value={make} onChange={(event) => { setMake(event.target.value); setPage(1); }}>
-          <option value="">Alla märken</option>
-          {makes.map((item) => <option key={item.make} value={item.make}>{item.make}</option>)}
-        </select>
-        <select value={segment} onChange={(event) => { setSegment(event.target.value); setPage(1); }}>
-          <option value="">Privat och företag</option>
-          <option value="Privat">Privat</option>
-          <option value="Företag">Företag</option>
-        </select>
-      </div>
-      <div className="sorts">
-        {(["newest", "profit", "margin", "price", "risk"] as SortKey[]).map((key) => (
-          <button key={key} className={sort === key ? "active" : ""} onClick={() => { setSort(key); setPage(1); }}>
-            {key === "newest" ? "Nyast" : key === "profit" ? "Vinst" : key === "margin" ? "Vinst %" : key === "price" ? "Pris" : "Lägst risk"}
-          </button>
-        ))}
-      </div>
-      {error ? <p className="error">{error}</p> : null}
-      {!data ? <p>Hämtar bilar…</p> : null}
-      {data && data.deals.length === 0 ? <p className="note">Inget i den här vyn ännu. Avläsningen fortsätter.</p> : null}
-      <div className="list">
-        {data?.deals.map((deal) => <Card key={deal.id} deal={deal} onOpen={onOpen} />)}
-      </div>
-      {data && data.total > 0 ? (
-        <div className="pager">
-          <button className="ghost" disabled={page <= 1} onClick={() => setPage((value) => value - 1)}>Föregående</button>
-          <span>{page} / {pages} · {num(data.total)}</span>
-          <button className="ghost" disabled={page >= pages} onClick={() => setPage((value) => value + 1)}>Nästa</button>
-        </div>
-      ) : null}
-    </section>
-  );
-}
-
-function Card({ deal, onOpen }: { deal: DealCard; onOpen: (id: string) => void }) {
-  const profit = deal.netProfit;
-  return (
-    <button className={`card${deal.publishedAt && Date.now() - deal.publishedAt < 30 * 60_000 ? " new" : ""}`} onClick={() => onOpen(deal.id)}>
-      {deal.image ? <img className="photo" alt="" src={deal.image} referrerPolicy="no-referrer" /> : null}
-      <div className="card-top">
-        <span className="muted">{ago(deal.publishedAt)}</span>
-        <span>{deal.publishedAt && Date.now() - deal.publishedAt < 30 * 60_000 ? <span className="ny">NY</span> : null} {deal.segment ?? "Okänd säljare"}{deal.location ? ` · ${deal.location}` : ""}</span>
-      </div>
-      <h2>{deal.heading}</h2>
-      <p className="meta">
-        {[deal.year, deal.spec, deal.fuel, deal.mileageMil != null ? `${num(deal.mileageMil)} mil` : null].filter(Boolean).join(" · ")}
-      </p>
-      <div className="money">
-        <div>
-          <span className="muted">Annons</span>
-          <strong>{kr(deal.price)}</strong>
-        </div>
-        <div className={profit == null ? "" : profit >= 0 ? "plus" : "minus"}>
-          <span className="muted">Vinst</span>
-          <strong>{profit == null ? "–" : `${profit >= 0 ? "+" : ""}${kr(profit)}`}</strong>
-        </div>
-      </div>
-      {deal.unvaluedReason ? <span className="reason">{deal.unvaluedReason}</span> : (
-        <p className="range">
-          {sureDeal(deal) ? <span className="sure">Säkert fynd</span> : null}
-          {deal.compCount ?? 0} liknande · säkerhet {deal.confidence ?? "–"} ({confidenceLabel(deal.confidence)})
-          {deal.p25 != null && deal.p75 != null ? ` · ${kr(deal.p25)}–${kr(deal.p75)}` : ""}
-          {deal.carinfoValue != null ? " · Car.info inne" : ""}
-        </p>
-      )}
-    </button>
-  );
-}
-
 function Detail({ id, onBack }: { id: string; onBack: () => void }) {
   const [data, setData] = useState<DealDetail | null>(null);
   const [costs, setCosts] = useState<Costs>(emptyCosts);
@@ -317,9 +224,28 @@ function Detail({ id, onBack }: { id: string; onBack: () => void }) {
   const max = Math.max(...(data.comps?.comps.map((comp) => comp.adjusted) ?? [1]));
   return (
     <article className="detail">
-      <div className="pad">
+      <div className="pad detail-bar">
         <button className="ghost back" onClick={onBack}>Tillbaka</button>
+        <Heart
+          on={Boolean(deal.isFavorite)}
+          label={deal.heading}
+          onToggle={() => {
+            const next = !deal.isFavorite;
+            const patch = (on: boolean) => setData((current) => (current ? { ...current, deal: { ...current.deal, isFavorite: on, favorite: on ? current.deal.favorite : null } } : current));
+            patch(next);
+            setFavorite(deal.id, next).then(() => { if (next) load(); }).catch(() => { patch(!next); setError("Kunde inte ändra favoriten. Försök igen."); });
+          }}
+        />
       </div>
+      {deal.favorite ? (
+        <div className="pad fav-note">
+          {deal.favorite.gone ? <span className="badge dark">Annonsen är såld eller borttagen</span> : null}
+          {deal.favorite.priceDelta != null && deal.favorite.priceDelta !== 0 ? (
+            <span className={`badge ${deal.favorite.priceDelta < 0 ? "good" : "bad"}`}>Priset har gått {deal.favorite.priceDelta < 0 ? "ned" : "upp"} {kr(Math.abs(deal.favorite.priceDelta))} sedan du sparade bilen</span>
+          ) : null}
+          <span className="badge">Sparad {ago(deal.favorite.addedAt)}</span>
+        </div>
+      ) : null}
       {deal.image ? <img className="hero-img" alt="" src={deal.image} referrerPolicy="no-referrer" /> : null}
       <div className="pad">
         <p className="eyebrow">{ago(deal.publishedAt)} · {deal.segment ?? "Okänd säljare"}</p>
@@ -428,13 +354,6 @@ function Detail({ id, onBack }: { id: string; onBack: () => void }) {
 }
 
 /** Notisvillkoret: hög säkerhet och annonspriset under intervallets nedre gräns. */
-function sureDeal(deal: DealCard): boolean {
-  return (
-    !deal.unvaluedReason && deal.netProfit != null && deal.netProfit > 0 && (deal.confidence ?? 0) >= 70 &&
-    deal.price != null && deal.marketLo != null && deal.price <= deal.marketLo
-  );
-}
-
 function Valuation({ deal, market }: { deal: DealCard; market: MarketInfo }) {
   const lo = Math.min(market.lo, deal.price ?? market.lo) * 0.97;
   const hi = Math.max(market.hi, deal.price ?? market.hi) * 1.03;

@@ -1,5 +1,6 @@
 import { openSql } from "./sql.js";
 import type { Db } from "./kv.js";
+import { UI_INDEXES, UI_TABLES } from "./ui-schema.js";
 
 export type { Db } from "./kv.js";
 export { getSettings, kvGet, kvSet, saveSettings } from "./kv.js";
@@ -206,5 +207,7 @@ CREATE INDEX IF NOT EXISTS ix_needs ON listings(needs_value, published_at);
 CREATE INDEX IF NOT EXISTS ix_regno ON listings(regno);
 CREATE INDEX IF NOT EXISTS ix_reason ON listings(status, unvalued_reason, published_at);
 CREATE INDEX IF NOT EXISTS ix_price_hist ON price_history(listing_id, seen_at);
+${UI_TABLES};
+${UI_INDEXES};
 `;
 

@@ -1,4 +1,5 @@
-import type { Costs, DealCard, DealView, Settings, SortKey, TaxModel } from "../shared/types";
+import { filterToParams, type DealFilter } from "../shared/filters";
+import type { Costs, DealCard, TaxModel } from "../shared/types";
 
 export class AuthError extends Error {}
 
@@ -20,24 +21,28 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return response.json() as Promise<T>;
 }
 
-export type DealList = { total: number; page: number; pageSize: number; deals: DealCard[] };
+export type DealList = { deals: DealCard[]; page: number; pageSize: number; hasMore: boolean; total: number | null; totalCapped: boolean };
 
-export function fetchDeals(query: {
-  view: DealView;
-  sort: SortKey;
-  page: number;
-  q?: string;
-  make?: string;
-  fuel?: string;
-  segment?: string;
-}) {
-  const params = new URLSearchParams({ view: query.view, sort: query.sort, page: String(query.page) });
-  if (query.q) params.set("q", query.q);
-  if (query.make) params.set("make", query.make);
-  if (query.fuel) params.set("fuel", query.fuel);
-  if (query.segment) params.set("segment", query.segment);
+export function fetchDeals(filter: DealFilter, page: number) {
+  const params = filterToParams(filter);
+  params.set("page", String(page));
   return api<DealList>(`/api/deals?${params}`);
 }
+
+export type Facets = {
+  at: number;
+  makes: Array<{ key: string; name: string; n: number; models: Array<{ key: string; name: string; n: number }> }>;
+  fuels: Array<{ value: string; n: number }>;
+  gearboxes: Array<{ value: string; n: number }>;
+  drives: Array<{ value: string; n: number }>;
+  sellers: Array<{ value: string; n: number }>;
+  locations: Array<{ value: string; n: number }>;
+};
+
+export type SavedFilter = { id: number; name: string; query: string; createdAt: number };
+
+export const setFavorite = (id: string, on: boolean) =>
+  api<{ ok: boolean }>(`/api/favorites/${encodeURIComponent(id)}`, { method: on ? "PUT" : "DELETE" });
 
 export type CompRow = {
   id: string;

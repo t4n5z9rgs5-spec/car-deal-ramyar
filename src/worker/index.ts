@@ -7,13 +7,15 @@ import {
   enqueueCarinfo,
   filterOptions,
   getDeal,
-  listDeals,
   openAlerts,
   quotaUsed,
   updateDeal,
   upsertListings,
 } from "../server/catalog.js";
 import { backtestSummary } from "../server/catalog.js";
+import { parseFilter } from "../shared/filters.js";
+import { getFacets, queryDeals } from "../server/deals-query.js";
+import { addFavorite, deleteSavedFilter, ensureUiTables, favoriteFor, listFavorites, listSavedFilters, removeFavorite, saveFilter } from "../server/favorites.js";
 import { getSettings, kvGet, saveSettings, type Db } from "../server/kv.js";
 import { parseLookup } from "../server/lookup.js";
 import { hostedStatus } from "../server/hosted-status.js";
@@ -80,30 +82,52 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     return json({ ok: true }, 200, { "set-cookie": "cd_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax" });
   }
   if (path === "/api/me") return json({ ok: true });
+  await ensureUiTables(store);
   if (path === "/api/deals" && request.method === "GET") {
-    const view = url.searchParams.get("view");
-    const sort = url.searchParams.get("sort");
-    return json(await listDeals(store, {
-      view: view === "unvalued" || view === "all" || view === "osakra" ? view : "fynd",
-      sort: sort === "profit" || sort === "margin" || sort === "price" || sort === "risk" ? sort : "newest",
-      page: Math.max(1, Number(url.searchParams.get("page") ?? 1)),
-      pageSize: 20,
-      q: url.searchParams.get("q") ?? undefined,
-      make: url.searchParams.get("make") ?? undefined,
-      fuel: url.searchParams.get("fuel") ?? undefined,
-      segment: url.searchParams.get("segment") ?? undefined,
-      yearMin: num(url.searchParams.get("yearMin")),
-      yearMax: num(url.searchParams.get("yearMax")),
-      priceMin: num(url.searchParams.get("priceMin")),
-      priceMax: num(url.searchParams.get("priceMax")),
-    }));
+    const filter = parseFilter(url.searchParams);
+    const page = Math.max(1, Math.floor(Number(url.searchParams.get("page") ?? 1)) || 1);
+    return json(await queryDeals(store, filter, page));
+  }
+  if (path === "/api/facets" && request.method === "GET") {
+    return json(await getFacets(store, Date.now(), url.searchParams.get("refresh") === "1"));
+  }
+  if (path === "/api/favorites" && request.method === "GET") {
+    return json({ deals: await listFavorites(store) });
+  }
+  const favMatch = path.match(/^\/api\/favorites\/([^/]+)$/);
+  if (favMatch && request.method === "PUT") {
+    try {
+      if (!(await addFavorite(store, favMatch[1]))) return json({ error: "Bilen finns inte" }, 404);
+    } catch (error) {
+      return json({ error: error instanceof Error ? error.message : "Kunde inte spara" }, 400);
+    }
+    return json({ ok: true, isFavorite: true });
+  }
+  if (favMatch && request.method === "DELETE") {
+    await removeFavorite(store, favMatch[1]);
+    return json({ ok: true, isFavorite: false });
+  }
+  if (path === "/api/saved-filters" && request.method === "GET") return json({ filters: await listSavedFilters(store) });
+  if (path === "/api/saved-filters" && request.method === "POST") {
+    const body = (await request.json().catch(() => ({}))) as { name?: string; query?: string };
+    try {
+      return json({ filter: await saveFilter(store, String(body.name ?? ""), String(body.query ?? "")) });
+    } catch (error) {
+      return json({ error: error instanceof Error ? error.message : "Kunde inte spara filtret" }, 400);
+    }
+  }
+  const savedMatch = path.match(/^\/api\/saved-filters\/(\d+)$/);
+  if (savedMatch && request.method === "DELETE") {
+    await deleteSavedFilter(store, Number(savedMatch[1]));
+    return json({ ok: true });
   }
   const dealMatch = path.match(/^\/api\/deals\/([^/]+)$/);
   if (dealMatch && request.method === "GET") {
     const deal = await getDeal(store, dealMatch[1]);
     if (!deal) return json({ error: "Bilen finns inte" }, 404);
     const extra = await dealCosts(store, dealMatch[1]);
-    return json({ deal, costs: extra?.costs, costsCustom: extra?.custom ?? false, haircutOverride: extra?.haircut ?? null, taxOverride: extra?.tax ?? null, comps: await compsFor(store, dealMatch[1], 80) });
+    const favorite = await favoriteFor(store, dealMatch[1]);
+    return json({ deal: { ...deal, isFavorite: Boolean(favorite), favorite }, costs: extra?.costs, costsCustom: extra?.custom ?? false, haircutOverride: extra?.haircut ?? null, taxOverride: extra?.tax ?? null, comps: await compsFor(store, dealMatch[1], 80) });
   }
   if (dealMatch && request.method === "PATCH") {
     if (!(await getDeal(store, dealMatch[1]))) return json({ error: "Bilen finns inte" }, 404);

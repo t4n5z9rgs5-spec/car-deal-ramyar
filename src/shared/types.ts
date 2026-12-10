@@ -58,6 +58,19 @@ export type DealCard = {
   marketConfidence: number | null;
   marketLevel: string | null;
   marketFlags: string[];
+  /** Sätts av API:t. Saknas på kort som kommer från äldre vägar. */
+  isFavorite?: boolean;
+  favorite?: FavoriteInfo | null;
+};
+
+export type FavoriteInfo = {
+  addedAt: number;
+  priceAtAdd: number | null;
+  /** Nuvarande pris minus priset när bilen sparades. Negativt = billigare. */
+  priceDelta: number | null;
+  /** Annonsen har försvunnit från Blocket (såld eller borttagen). */
+  gone: boolean;
+  goneAt: number | null;
 };
 
 export type Settings = {
