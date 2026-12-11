@@ -198,7 +198,7 @@ async function housekeeping(db: Db, carinfo: CarinfoClient, force = false) {
   if (!force && Date.now() - lastHousekeepAt < HOUSEKEEP_MS) return;
   lastHousekeepAt = Date.now();
   await notifyDeals(db);
-  await queueCarinfoCandidates(db);
+  await queueCandidatesThrottled(db);
   await drainCarinfo(db, carinfo);
   await raiseHealth(db);
 }
@@ -251,7 +251,7 @@ async function tick(db: Db, blocket: BlocketClient, carinfo: CarinfoClient) {
     await notifyDeals(db);
   } else if (Date.now() + 20_000 < nextPollAt) {
     runtime.phase = "väntar på nya annonser";
-    await queueCarinfoCandidates(db);
+    await queueCandidatesThrottled(db);
     await drainCarinfo(db, carinfo);
   }
   await housekeeping(db, carinfo);
@@ -373,7 +373,7 @@ async function runPoll(db: Db, blocket: BlocketClient) {
       // Annonserna är redan sparade. Går värderingen fel står de kvar som väntande och tas av valuePending.
       try {
         await valueListings(db, touched);
-        await notifyDeals(db);
+        await notifyDeals(db, true);
         await offerCarinfo(db, touched);
       } catch (error) {
         console.log(`avläsning: värdering av ${touched.length} bilar gick fel, de står kvar som väntande: ${String((error as Error)?.message ?? error).slice(0, 160)}`);
@@ -500,7 +500,23 @@ async function valuePendingSteps(db: Db): Promise<number> {
   return total;
 }
 
-async function notifyDeals(db: Db) {
+let lastNotifyAt = 0;
+const NOTIFY_MIN_GAP_MS = 60_000;
+let lastCandidatesAt = 0;
+const CANDIDATES_MIN_GAP_MS = 5 * 60_000;
+
+/** Samma sökning som queueCarinfoCandidates men högst var femte minut (den läser tiotusentals rader). */
+async function queueCandidatesThrottled(db: Db) {
+  if (Date.now() - lastCandidatesAt < CANDIDATES_MIN_GAP_MS) return;
+  lastCandidatesAt = Date.now();
+  await queueCarinfoCandidates(db);
+}
+
+async function notifyDeals(db: Db, force = false) {
+  // Varje kontroll läser om fyndkandidaterna i databasen. Direkt efter nya annonser (force) körs den alltid,
+  // annars högst en gång i minuten, så att Turso-läsningarna håller sig inom gratiskvoten.
+  if (!force && Date.now() - lastNotifyAt < NOTIFY_MIN_GAP_MS) return;
+  lastNotifyAt = Date.now();
   const subs = await db.get<{ n: number }>("SELECT COUNT(*) AS n FROM push_subs");
   if (!subs?.n) return;
   for (const row of await notifyReady(db)) {
