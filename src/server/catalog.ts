@@ -985,8 +985,8 @@ function parseFlags(raw: unknown): string[] {
   }
 }
 
-/** Räkningen går igenom hela tabellen. Sex timmar räcker: den visas bara på täckningssidan och i hälsokontrollen. */
-const STATS_TTL_MS = Number(process.env.STATS_TTL_MS ?? 6 * 60 * 60 * 1000);
+/** Räkningen går igenom hela tabellen. Ett dygn räcker: den visas bara på täckningssidan och i hälsokontrollen. */
+const STATS_TTL_MS = Number(process.env.STATS_TTL_MS ?? 24 * 60 * 60 * 1000);
 
 export async function coverageSnapshot(db: Db, force = false) {
   const cachedAt = Number((await kvGet(db, "stats_at")) ?? 0);
@@ -1114,18 +1114,6 @@ export async function markAlertPushed(db: Db, id: number) {
 
 export async function openAlerts(db: Db) {
   return db.all("SELECT id, code, text, created_at FROM alerts WHERE resolved_at IS NULL ORDER BY created_at DESC");
-}
-
-export async function filterOptions(db: Db) {
-  const makes = await db.all<{ make: string; n: number }>(
-    `SELECT make, COUNT(*) AS n FROM listings WHERE status='active' AND make != ''
-     GROUP BY make ORDER BY n DESC LIMIT 80`,
-  );
-  const fuels = await db.all<{ fuel: string; n: number }>(
-    `SELECT fuel, COUNT(*) AS n FROM listings WHERE status='active' AND fuel IS NOT NULL
-     GROUP BY fuel ORDER BY n DESC`,
-  );
-  return { makes, fuels };
 }
 
 export async function dealCosts(

@@ -11,7 +11,6 @@ import {
   compsFor,
   dealCosts,
   enqueueCarinfo,
-  filterOptions,
   getDeal,
   listDeals,
   openAlerts,
@@ -23,6 +22,7 @@ import {
 } from "./catalog.js";
 import { getSettings, openDatabase, saveSettings } from "./db.js";
 import { backtestSummary } from "./catalog.js";
+import { filterOptions } from "./deals-query.js";
 import {
   fetchListing,
   lookupCarinfo,

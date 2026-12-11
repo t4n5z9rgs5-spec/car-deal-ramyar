@@ -6,7 +6,6 @@ import {
   priceHistory,
   dealCosts,
   enqueueCarinfo,
-  filterOptions,
   getDeal,
   openAlerts,
   quotaUsed,
@@ -15,7 +14,7 @@ import {
 } from "../server/catalog.js";
 import { backtestSummary } from "../server/catalog.js";
 import { parseFilter } from "../shared/filters.js";
-import { getFacets, queryDeals } from "../server/deals-query.js";
+import { filterOptions, getFacets, queryDeals } from "../server/deals-query.js";
 import { addFavorite, deleteSavedFilter, ensureUiTables, favoriteFor, listFavorites, listSavedFilters, removeFavorite, saveFilter } from "../server/favorites.js";
 import { getSettings, kvGet, saveSettings, type Db } from "../server/kv.js";
 import { parseLookup } from "../server/lookup.js";
@@ -169,7 +168,7 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     const [settings, hosted, backtest, alerts, valUsed, plateUsed] = await Promise.all([
       getSettings(store),
       hostedStatus(store),
-      cached(store, "backtest", 10 * 60_000, () => backtestSummary(store)),
+      cached(store, "backtest", 60 * 60_000, () => backtestSummary(store)),
       openAlerts(store),
       quotaUsed(store, "val"),
       quotaUsed(store, "plate"),

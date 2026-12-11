@@ -2,6 +2,7 @@ import type { DealFilter } from "../shared/filters.js";
 import type { DealCard, FavoriteInfo } from "../shared/types.js";
 import { toCard } from "./catalog.js";
 import { getSettings, kvGet, kvSet, type Db } from "./kv.js";
+import { cached } from "./ui-cache.js";
 
 export const PAGE_SIZE = 30;
 /** Räknar högst så här många träffar. Dyrare räkning läser fler rader i Turso. */
@@ -125,24 +126,20 @@ export function buildDealQuery(filter: DealFilter, ctx: QueryContext): BuiltQuer
       order = "net_profit DESC, published_at DESC, id DESC";
   }
   const whereSql = where.join(" AND ");
-  return { where: whereSql, listWhere: orderIndexPays(filter, ctx) ? whereSql.replace("unvalued_reason IS NULL AND needs_value = 0 AND net_profit >= ?", "+unvalued_reason IS NULL AND +needs_value = 0 AND +net_profit >= ?") : whereSql, args, order };
+  // Listan läser alltid vinstintervallet i ix_f_cover (net_profit >= gränsen, några tusen index-rader) och sorterar dem.
+  // Tidigare hoppades vinstindexet över för vanlig bläddring (+net_profit), och då lästes alla ~137 000 aktiva rader
+  // i indexet för varje sidladdning. Det var den största källan till Turso-läsningar från appen.
+  return { where: whereSql, listWhere: whereSql, args, order };
 }
 
 /**
- * Vid vanlig bläddring (bara fynd med rimlig vinstgräns, inga smala filter) går det snabbast att läsa i
- * sorteringens eget index och stanna efter en sida. Då hoppar vi över vinstindexet för själva listan.
- * Med smala filter eller hög vinstgräns är vinstindexet billigare, för det läser bara de få fynden.
+ * Frågor som ändå måste läsa hela indexet (alla bilar eller orimligt låg vinstgräns) sparas en stund i kv,
+ * så att samma vy inte läser ~137 000 rader varje gång den öppnas.
  */
-function orderIndexPays(filter: DealFilter, ctx: QueryContext): boolean {
-  if (filter.view !== "fynd") return false;
-  if (!["newest", "price", "mileage", "year"].includes(filter.sort)) return false;
-  if ((filter.minProfit ?? ctx.threshold) > 30_000) return false;
-  const narrow =
-    filter.q || filter.makes.length || filter.models.length || filter.fuels.length || filter.gearboxes.length ||
-    filter.drives.length || filter.locations.length || filter.seller || filter.minConf != null || filter.sureOnly ||
-    filter.mileMin != null || filter.mileMax != null || filter.yearMin != null || filter.yearMax != null ||
-    filter.priceMin != null || filter.priceMax != null;
-  return !narrow;
+export function isWideQuery(filter: DealFilter, ctx: QueryContext): boolean {
+  if (filter.view === "fynd" || filter.view === "osakra") return (filter.minProfit ?? ctx.threshold) < 5000;
+  if (filter.minProfit != null && filter.minProfit >= 5000) return false;
+  return true;
 }
 
 /** De kolumner kortet behöver. market_comps_json och annat tungt hämtas inte till listan. */
@@ -166,8 +163,25 @@ export type DealPage = {
   totalCapped: boolean;
 };
 
+const WIDE_TTL_MS = 30 * 60_000;
+
 export async function queryDeals(db: Db, filter: DealFilter, page: number): Promise<DealPage> {
   const settings = await getSettings(db);
+  const ctx = { threshold: settings.profitThreshold, minConfidence: settings.minConfidence };
+  if (isWideQuery(filter, ctx)) {
+    const key = `deals_${hashKey(JSON.stringify([filter, Math.max(1, Math.floor(page) || 1), ctx]))}`;
+    return cached(db, key, WIDE_TTL_MS, () => queryDealsNow(db, filter, page, settings));
+  }
+  return queryDealsNow(db, filter, page, settings);
+}
+
+function hashKey(text: string): string {
+  let h = 5381;
+  for (let i = 0; i < text.length; i++) h = ((h * 33) ^ text.charCodeAt(i)) >>> 0;
+  return h.toString(36);
+}
+
+async function queryDealsNow(db: Db, filter: DealFilter, page: number, settings: Awaited<ReturnType<typeof getSettings>>): Promise<DealPage> {
   const built = buildDealQuery(filter, { threshold: settings.profitThreshold, minConfidence: settings.minConfidence });
   const safePage = Math.max(1, Math.floor(page) || 1);
   const offset = Math.min(MAX_OFFSET, (safePage - 1) * PAGE_SIZE);
@@ -288,6 +302,15 @@ async function computeFacets(db: Db, now: number): Promise<Facets> {
     drives: fold((row) => row.drive),
     sellers: fold((row) => row.segment),
     locations: places.map((row) => ({ value: row.location, n: Number(row.n) })),
+  };
+}
+
+/** /api/filters: märken och bränslen ur de dygnscachade facetterna i stället för två genomläsningar av alla annonser. */
+export async function filterOptions(db: Db) {
+  const facets = await getFacets(db);
+  return {
+    makes: facets.makes.slice(0, 80).map((make) => ({ make: make.name, n: make.n })),
+    fuels: facets.fuels.map((fuel) => ({ fuel: fuel.value, n: fuel.n })),
   };
 }
 
