@@ -1,9 +1,5 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
-import { useScroll } from "framer-motion";
-const Showroom = lazy(() => import("./Showroom").then((mod) => ({ default: mod.Showroom })));
-
-type ShowMotion = { yaw: number; tilt: number; spin: boolean };
-import { canShow3d } from "./device";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { CarSpinner } from "./CarSpinner";
 
 import type { Costs, DealCard, Settings, TaxModel } from "../shared/types";
 import { DEFAULT_SETTINGS } from "../shared/types";
@@ -143,52 +139,16 @@ export function App() {
 
 function Home({ onList, status }: { onList: () => void; status: Status | null }) {
   const stage = useRef<HTMLDivElement>(null);
-  const motion = useRef<ShowMotion>({ yaw: 0, tilt: 0, spin: true });
-  const { scrollYProgress } = useScroll({ container: stage });
-  const [color, setColor] = useState("#d01212");
-  const [show3d, setShow3d] = useState(false);
-  const [ready3d, setReady3d] = useState(false);
-  const onReady = useCallback(() => setReady3d(true), []);
-  // Affischbilden syns direkt. 3D laddas först när webbläsaren är ledig, och bara på enheter som orkar.
-  useEffect(() => {
-    if (!canShow3d()) return;
-    const idle = (window as Window & { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number }).requestIdleCallback;
-    if (idle) {
-      const handle = idle(() => setShow3d(true), { timeout: 1500 });
-      return () => (window as Window & { cancelIdleCallback?: (h: number) => void }).cancelIdleCallback?.(handle);
-    }
-    const timer = window.setTimeout(() => setShow3d(true), 700);
-    return () => window.clearTimeout(timer);
-  }, []);
-  useEffect(() => scrollYProgress.on("change", (value) => {
-    motion.current.yaw = value * 1.35;
-    motion.current.spin = value < 0.08;
-  }), [scrollYProgress]);
   return (
     <div className="home-scroll" ref={stage}>
       <div className="hero">
-        <div className="hero-stage" onPointerMove={(event) => {
-          const box = event.currentTarget.getBoundingClientRect();
-          motion.current.tilt = (event.clientX - box.left) / box.width - 0.5;
-        }}>
-          <img className={`poster-img${ready3d ? " hidden" : ""}`} src="/models/toycar-poster.webp" alt="" decoding="async" fetchPriority="high" />
-          {show3d ? (
-            <div className={`stage3d${ready3d ? " ready" : ""}`}>
-              <Suspense fallback={null}>
-                <Showroom color={color} motion={motion} onReady={onReady} />
-              </Suspense>
-            </div>
-          ) : null}
+        <div className="hero-stage">
+          <CarSpinner scrollRef={stage} />
         </div>
         <div className="hero-copy">
           <p className="eyebrow">Showroom</p>
           <h1>Nya<br />fynd</h1>
           <p className="lead">{status?.coverage.blocketTotal ? `${num(status.coverage.active)} bilar inne av ${num(status.coverage.blocketTotal)} på Blocket.` : "Läser begagnade bilar på Blocket."}</p>
-          <div className="swatches" aria-label="Lack">
-            {["#111111", "#d7d7d7", "#d01212", "#1d4ed8"].map((swatch) => (
-              <button key={swatch} style={{ background: swatch }} aria-label={swatch} onClick={() => setColor(swatch)} />
-            ))}
-          </div>
           <button className="primary" style={{ width: "auto", padding: "0 22px" }} onClick={onList}>Se bilarna</button>
         </div>
       </div>
