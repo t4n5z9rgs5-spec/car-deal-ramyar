@@ -583,11 +583,20 @@ export async function markNotified(db: Db, id: string, now = Date.now()) {
 }
 
 export async function finishSweepRemovals(db: Db, sweepId: number, sweepStarted: number, now = Date.now()) {
-  await db.run(
-    `UPDATE listings SET miss_count = miss_count + 1
-     WHERE status = 'active' AND first_seen_at < ? AND (last_sweep_id IS NULL OR last_sweep_id != ?)`,
-    sweepStarted, sweepId,
-  );
+  // Ett nytt försök efter ett tidsgränsfel får aldrig räkna upp två gånger: markeringen i kv skrivs i samma
+  // batch (en transaktion) som uppräkningen, och uppräkningen hoppar över om markeringen redan finns.
+  await db.batch([
+    {
+      sql: `UPDATE listings SET miss_count = miss_count + 1
+     WHERE status = 'active' AND first_seen_at < ? AND (last_sweep_id IS NULL OR last_sweep_id != ?)
+       AND NOT EXISTS (SELECT 1 FROM kv WHERE key = 'miss_applied' AND value = ?)`,
+      args: [sweepStarted, sweepId, String(sweepId)],
+    },
+    {
+      sql: "INSERT INTO kv(key, value) VALUES('miss_applied', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      args: [String(sweepId)],
+    },
+  ]);
   const gone = await db.all<Record<string, any>>(
     `SELECT id, price, expected_sale, first_seen_at, segment, comp_count, confidence, published_at
      FROM listings WHERE status = 'active' AND miss_count >= 3`,
