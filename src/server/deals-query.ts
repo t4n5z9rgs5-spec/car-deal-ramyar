@@ -133,7 +133,7 @@ export function buildDealQuery(filter: DealFilter, ctx: QueryContext): BuiltQuer
 }
 
 /**
- * Frågor som ändå måste läsa hela indexet (alla bilar eller orimligt låg vinstgräns) sparas en stund i kv,
+ * Frågor som ändå måste läsa hela indexet (alla bilar eller orimligt låg vinstgräns) sparas två timmar i kv,
  * så att samma vy inte läser ~137 000 rader varje gång den öppnas.
  */
 export function isWideQuery(filter: DealFilter, ctx: QueryContext): boolean {
@@ -163,7 +163,7 @@ export type DealPage = {
   totalCapped: boolean;
 };
 
-const WIDE_TTL_MS = 30 * 60_000;
+const WIDE_TTL_MS = 2 * 60 * 60_000;
 
 export async function queryDeals(db: Db, filter: DealFilter, page: number): Promise<DealPage> {
   const settings = await getSettings(db);
