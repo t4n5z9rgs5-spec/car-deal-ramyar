@@ -314,9 +314,9 @@ function materialChange(row: Record<string, any>, statement: Statement): boolean
   if (!oldValue !== !newValue) return true;
   if (oldValue && Math.abs(newValue - oldValue) / oldValue > 0.03) return true;
   if (Math.abs(Number(row.confidence ?? 0) - Number(next.confidence ?? 0)) >= 5) return true;
-  // En bil som värderats om med en ny modell ska få den nya modellens version, även om värdet blev nästan
-  // detsamma. Annars står den kvar med en äldre, mindre strikt värdering och räknas som säkert fynd.
-  if (next.version != null && (row.market_version ?? null) !== next.version) return true;
+  // Bara första gången en bil får en modellversion. Att skriva om alla 135 000 bilar vid varje omträning
+  // skulle äta Turso-kvoten (10 M skrivningar i månaden); ändras värdet eller säkerheten märkbart skrivs det ändå.
+  if ((row.market_version ?? null) == null && next.version != null) return true;
   return false;
 }
 
