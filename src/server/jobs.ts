@@ -255,8 +255,11 @@ async function tick(db: Db, blocket: BlocketClient, carinfo: CarinfoClient) {
     await drainCarinfo(db, carinfo);
   }
   await housekeeping(db, carinfo);
-  if (valued === 0) await sleep(800);
+  // Inget att göra: vänta till nästa avläsning (högst 5 s i taget) i stället för att fråga databasen varje sekund.
+  if (valued === 0) await sleep(Math.max(300, Math.min(IDLE_SLEEP_MS, nextPollAt - Date.now() - 200)));
 }
+
+const IDLE_SLEEP_MS = Number(process.env.IDLE_SLEEP_MS ?? 5000);
 
 let marketQueue: Array<{ make_key: string; model_key: string }> | null = null;
 let marketQueueVersion: string | null = null;
@@ -582,8 +585,20 @@ export async function sweepIntervalMs(db: Db, now = Date.now()): Promise<number>
   return interval;
 }
 
+let sweepCheckedAt = 0;
+const SWEEP_CHECK_GAP_MS = 30_000;
+
 async function sweepDue(db: Db): Promise<boolean> {
   if (live) return true;
+  if (forceSweep) return true;
+  // Frågan om ett svep ska starta ställs högst varje halv minut. Det är bara den här processen som startar svep.
+  if (Date.now() - sweepCheckedAt < SWEEP_CHECK_GAP_MS) return false;
+  const due = await sweepDueNow(db);
+  if (!due) sweepCheckedAt = Date.now();
+  return due;
+}
+
+async function sweepDueNow(db: Db): Promise<boolean> {
   const running = await db.get("SELECT id FROM sweeps WHERE status = 'running' LIMIT 1");
   if (running) return true;
   if (forceSweep) return true;
@@ -622,6 +637,7 @@ export function resetSweepMemory() {
   sliceSeen = null;
   unsavedSteps = 0;
   nextPollAt = 0;
+  sweepCheckedAt = 0;
   lastHousekeepAt = 0;
   marketQueue = null;
   marketCheckAt = 0;
