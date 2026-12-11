@@ -130,15 +130,19 @@ export async function crawlUntil(db: Db, blocket: BlocketClient, carinfo: Carinf
   stopped = false;
   runtime.phase = "hämtar ikapp nya annonser";
   let failures = 0;
+  startTickWatchdog();
   while (!stopped && Date.now() < deadlineMs) {
     const before = Date.now();
     try {
+      tickStartedAt = Date.now();
       await tick(db, blocket, carinfo);
+      tickStartedAt = 0;
       failures = 0;
     } catch (error) {
       // Inget enskilt fel får avsluta processen. Logga, vänta en stund och fortsätt.
       failures += 1;
       const wait = Math.min(60_000, 3000 * 2 ** Math.min(failures - 1, 5));
+      tickStartedAt = 0;
       runtime.lastError = error instanceof Error ? error.message : String(error);
       runtime.phase = "fel, försöker igen";
       console.log(`tick: fel nr ${failures}, väntar ${Math.round(wait / 1000)} s: ${String(runtime.lastError).slice(0, 200)}`);
@@ -151,6 +155,34 @@ export async function crawlUntil(db: Db, blocket: BlocketClient, carinfo: Carinf
     await flushSweep(db);
   } catch (error) {
     console.log(`flushSweep: ${String((error as Error)?.message ?? error).slice(0, 200)}`);
+  }
+}
+
+/**
+ * Sista skyddet: om ett enda steg i loopen står stilla längre än TICK_HANG_MS (till exempel ett anrop
+ * utan tidsgräns) avslutas processen med fel. Steget "Starta en ny run if this one failed" i crawl.yml
+ * startar då en ny körning direkt, i stället för att vänta på vakthunden i upp till 12–15 minuter.
+ */
+const TICK_HANG_MS = Number(process.env.TICK_HANG_MS ?? 6 * 60_000);
+let tickStartedAt = 0;
+let watchdogTimer: NodeJS.Timeout | null = null;
+function startTickWatchdog() {
+  if (watchdogTimer || !(TICK_HANG_MS > 0)) return;
+  watchdogTimer = setInterval(() => {
+    if (tickStartedAt && Date.now() - tickStartedAt > TICK_HANG_MS) {
+      console.log(`vakthund i processen: steget "${runtime.phase}" har stått stilla i ${Math.round((Date.now() - tickStartedAt) / 1000)} s. Avslutar så att en ny körning tar över.`);
+      process.exit(3);
+    }
+  }, 15_000);
+  watchdogTimer.unref();
+}
+
+/** Sidoarbete (notiser, larm, Car.info-kö) får misslyckas utan att störa avläsningen. */
+async function sideTask(label: string, fn: () => Promise<unknown>) {
+  try {
+    await fn();
+  } catch (error) {
+    console.log(`${label}: fel, fortsätter: ${String((error as Error)?.message ?? error).slice(0, 160)}`);
   }
 }
 
@@ -187,8 +219,10 @@ async function tick(db: Db, blocket: BlocketClient, carinfo: CarinfoClient) {
     forcePoll = false;
     await runPoll(db, blocket);
     nextPollAt = Date.now() + 60_000;
-    await notifyDeals(db);
-    await raiseHealth(db);
+    await sideTask("notiser", () => notifyDeals(db));
+    await sideTask("hälsa", () => raiseHealth(db));
+    const late = Date.now() - (nextPollAt - 60_000);
+    if (late > 90_000) console.log(`avläsning: tog ${Math.round(late / 1000)} s`);
     return;
   }
   // Marknadsmodellen: tränas om dagligen (oftare medan databasen växer), sedan värderas allt om i små steg.
@@ -211,7 +245,7 @@ async function tick(db: Db, blocket: BlocketClient, carinfo: CarinfoClient) {
     await housekeeping(db, carinfo);
     return;
   }
-  const valued = await valuePending(db, 300);
+  const valued = await valuePendingSteps(db);
   if (valued > 0) {
     runtime.phase = "värderar lagrade bilar";
     await notifyDeals(db);
@@ -237,11 +271,18 @@ let marketChunkEndedAt = 0;
 async function marketMaintenance(db: Db): Promise<boolean> {
   if (marketQueue && marketQueue.length) {
     runtime.phase = `värderar om med ny marknadsmodell (${marketQueue.length} modeller kvar)`;
-    const until = Date.now() + 5000;
+    // Sluta i god tid före nästa avläsning, så att omvärderingen aldrig försenar nya annonser.
+    const until = Math.min(Date.now() + 5000, nextPollAt - 5000);
     let written = 0;
+    let done = 0;
     while (marketQueue.length && Date.now() < until) {
       const next = marketQueue.shift()!;
       written += await revalueModel(db, next.make_key, next.model_key);
+      done += 1;
+    }
+    if (done && marketQueue.length && marketQueueVersion) {
+      // Spara var kön står, så att en omstart fortsätter i stället för att börja om från början.
+      await kvSet(db, "market_revalue_progress", JSON.stringify({ version: marketQueueVersion, left: marketQueue }));
     }
     if (written) await notifyDeals(db);
     if (!marketQueue.length) {
@@ -273,10 +314,22 @@ async function marketMaintenance(db: Db): Promise<boolean> {
   } else if (!version || (await kvGet(db, "market_revalued")) === version) {
     return false;
   }
-  marketQueue = await db.all<{ make_key: string; model_key: string }>(
-    `SELECT make_key, model_key FROM listings WHERE status = 'active' AND make_key IS NOT NULL AND model_key IS NOT NULL
-     GROUP BY make_key, model_key ORDER BY MAX(COALESCE(net_profit, 0)) DESC`,
-  );
+  const savedRaw = await kvGet(db, "market_revalue_progress");
+  let saved: { version: string; left: Array<{ make_key: string; model_key: string }> } | null = null;
+  try {
+    saved = savedRaw ? JSON.parse(savedRaw) : null;
+  } catch {
+    saved = null;
+  }
+  if (saved && saved.version === version && Array.isArray(saved.left) && saved.left.length) {
+    marketQueue = saved.left;
+    console.log(`marknadsmodell: fortsätter omvärderingen (${marketQueue.length} modeller kvar)`);
+  } else {
+    marketQueue = await db.all<{ make_key: string; model_key: string }>(
+      `SELECT make_key, model_key FROM listings WHERE status = 'active' AND make_key IS NOT NULL AND model_key IS NOT NULL
+       GROUP BY make_key, model_key ORDER BY MAX(COALESCE(net_profit, 0)) DESC`,
+    );
+  }
   marketQueueVersion = version;
   return true;
 }
@@ -317,9 +370,14 @@ async function runPoll(db: Db, blocket: BlocketClient) {
     runtime.phase = `läser nya annonser, sida ${page}`;
     // Vid kallstart är hela sidan ny. Då väntar värderingen tills skivan är färdigläst, annars blir den fel och långsam.
     if (touched.length && touched.length <= BULK_NEW_PAGE) {
-      await valueListings(db, touched);
-      await notifyDeals(db);
-      await offerCarinfo(db, touched);
+      // Annonserna är redan sparade. Går värderingen fel står de kvar som väntande och tas av valuePending.
+      try {
+        await valueListings(db, touched);
+        await notifyDeals(db);
+        await offerCarinfo(db, touched);
+      } catch (error) {
+        console.log(`avläsning: värdering av ${touched.length} bilar gick fel, de står kvar som väntande: ${String((error as Error)?.message ?? error).slice(0, 160)}`);
+      }
     }
     if (decision === "overlap") {
       overlap = true;
@@ -428,6 +486,18 @@ async function drainCarinfo(db: Db, carinfo: CarinfoClient) {
 export async function lookupCarinfo(db: Db, carinfo: CarinfoClient, listingId: string, regno: string) {
   await enqueueCarinfo(db, listingId, regno, "ondemand");
   await drainCarinfo(db, carinfo);
+}
+
+/** Värderar väntande bilar i små steg, och slutar i god tid före nästa avläsning. */
+async function valuePendingSteps(db: Db): Promise<number> {
+  const stop = Math.min(Date.now() + 15_000, nextPollAt - 5000);
+  let total = 0;
+  for (;;) {
+    const n = await valuePending(db, 40);
+    total += n;
+    if (n < 40 || Date.now() >= stop) break;
+  }
+  return total;
 }
 
 async function notifyDeals(db: Db) {

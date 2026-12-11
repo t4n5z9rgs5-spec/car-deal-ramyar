@@ -110,3 +110,19 @@ test("avläsningen skriver ingenting för oförändrade annonser, svepet märker
   const cheaper = await planUpsert(db, [car("a", 90000), car("b", 110000)], { origin: "incremental", sweepId: null, sliceKey: null, now: Date.now() });
   assert.equal(cheaper.touched.length, 1);
 });
+
+test("ett databasanrop som aldrig svarar ger timeout och räknas som tillfälligt fel", async () => {
+  const { withTimeout, dbTimeout } = await import("../src/server/sql-client.js");
+  const saved = dbTimeout.ms;
+  dbTimeout.ms = 20;
+  try {
+    await assert.rejects(withTimeout("test", new Promise(() => undefined)), (error: Error) => {
+      assert.match(error.message, /timeout/);
+      assert.equal(isTransient(error), true);
+      return true;
+    });
+    assert.equal(await withTimeout("test", Promise.resolve(7)), 7);
+  } finally {
+    dbTimeout.ms = saved;
+  }
+});

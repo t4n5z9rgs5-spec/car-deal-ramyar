@@ -15,7 +15,26 @@ export function isTransient(error: unknown): boolean {
 }
 
 export const retryPolicy = { delaysMs: [500, 1000, 2000, 4000, 8000, 15000, 30000, 30000], sleep: (ms: number) => new Promise<void>((r) => setTimeout(r, ms)) };
-export const dbStats = { calls: 0, ms: 0, retries: 0 };
+export const dbStats = { calls: 0, ms: 0, retries: 0, timeouts: 0 };
+/**
+ * Ett anrop som aldrig får svar (tappad anslutning utan fel) får inte hänga avläsningen för alltid.
+ * Efter tidsgränsen räknas det som ett tillfälligt fel och görs om.
+ */
+export const dbTimeout = { ms: Number(process.env.DB_CALL_TIMEOUT_MS ?? 60_000) };
+
+export function withTimeout<T>(label: string, promise: Promise<T>, ms = dbTimeout.ms): Promise<T> {
+  if (!(ms > 0)) return promise;
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      dbStats.timeouts += 1;
+      reject(new Error(`timeout: databasen svarade inte inom ${Math.round(ms / 1000)} s (${label})`));
+    }, ms);
+  });
+  // Det övergivna anropet kan falla senare; det får inte bli ett obehandlat fel.
+  promise.catch(() => undefined);
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
 
 /** Kör om vid tillfälliga fel, med växande paus. Andra fel kastas direkt. */
 export async function withRetry<T>(label: string, fn: () => Promise<T>): Promise<T> {
@@ -46,22 +65,22 @@ export class Sql {
 
   async exec(sql: string): Promise<void> {
     for (const statement of sql.split(";").map((part) => part.trim()).filter(Boolean)) {
-      await withRetry("exec", () => this.runner.execute(statement));
+      await withRetry("exec", () => withTimeout("exec", this.runner.execute(statement)));
     }
   }
 
   async get<T>(sql: string, ...args: SqlValue[]): Promise<T | undefined> {
-    const result = await withRetry("sql", () => this.runner.execute({ sql, args: args as InArgs }));
+    const result = await withRetry("sql", () => withTimeout("sql", this.runner.execute({ sql, args: args as InArgs })));
     return result.rows[0] as T | undefined;
   }
 
   async all<T>(sql: string, ...args: SqlValue[]): Promise<T[]> {
-    const result = await withRetry("sql", () => this.runner.execute({ sql, args: args as InArgs }));
+    const result = await withRetry("sql", () => withTimeout("sql", this.runner.execute({ sql, args: args as InArgs })));
     return result.rows as T[];
   }
 
   async run(sql: string, ...args: SqlValue[]): Promise<{ changes: number; lastInsertRowid: number }> {
-    const result = await withRetry("sql", () => this.runner.execute({ sql, args: args as InArgs }));
+    const result = await withRetry("sql", () => withTimeout("sql", this.runner.execute({ sql, args: args as InArgs })));
     return { changes: Number(result.rowsAffected ?? 0), lastInsertRowid: Number(result.lastInsertRowid ?? 0) };
   }
 
@@ -75,14 +94,21 @@ export class Sql {
     const chunk = 150;
     for (let i = 0; i < statements.length; i += chunk) {
       const part = statements.slice(i, i + chunk).map((statement) => ({ sql: statement.sql, args: statement.args as InArgs }));
-      await withRetry("batch", () => client.batch(part, "write"));
+      // En batch kan ha 150 skrivningar och tar längre tid. Ge den tre gånger så lång tid.
+      await withRetry("batch", () => withTimeout("batch", client.batch(part, "write"), dbTimeout.ms * 3));
     }
   }
 
   async transaction<T>(fn: (db: Sql) => Promise<T>): Promise<T> {
     const client = this.runner as Client;
     if (typeof client.transaction !== "function") return fn(this);
-    return withRetry("transaction", async () => {
+    return withRetry("transaction", () =>
+      withTimeout("transaction", this.runTransaction(client, fn), dbTimeout.ms * 3),
+    );
+  }
+
+  private async runTransaction<T>(client: Client, fn: (db: Sql) => Promise<T>): Promise<T> {
+    {
       const tx = await client.transaction("write");
       try {
         const result = await fn(new Sql(tx));
@@ -92,7 +118,7 @@ export class Sql {
         await tx.rollback().catch(() => undefined);
         throw error;
       }
-    });
+    }
   }
 }
 

@@ -23,6 +23,7 @@ export async function sendPush(db: Db, payload: { title: string; body: string; u
       await webpush.sendNotification(
         { endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
         body,
+        { timeout: 15_000 },
       );
     } catch (error) {
       const status = (error as { statusCode?: number }).statusCode;

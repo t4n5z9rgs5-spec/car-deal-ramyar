@@ -96,6 +96,8 @@ export class BlocketClient {
     let response: Response;
     try {
       response = await fetch(url, {
+        // Ett svar som aldrig kommer får inte hänga avläsningen. Räknas som nätfel och görs om.
+        signal: AbortSignal.timeout(25_000),
         headers: {
           accept: "application/json",
           "accept-language": "sv-SE,sv;q=0.9",

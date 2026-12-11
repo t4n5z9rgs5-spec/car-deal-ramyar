@@ -254,6 +254,7 @@ export class CarinfoClient {
         headers,
         body: init.body,
         redirect: "manual",
+        signal: AbortSignal.timeout(25_000),
       });
       this.absorb(url, response);
       if (response.status >= 300 && response.status < 400) {

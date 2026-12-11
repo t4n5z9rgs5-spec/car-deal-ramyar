@@ -62,8 +62,8 @@ test("värdering av 60 bilar i 3 modeller tar en handfull databasanrop, inte ett
   await upsertListings(db, docs, { origin: "sweep", sweepId: 1, sliceKey: "s", now: Date.now() });
   const calls = counted(db);
   await valueMany(db, docs.map((doc) => doc.id));
-  // inställningar 1 + bilar 1 + en pool per modell 3 + en gemensam skrivning 1
-  assert.ok(calls.n <= 8, `för många anrop: ${calls.n}`);
+  // inställningar 1 + bilar 1 + två poolfrågor per modell (aktiva + nyss sålda, så att indexet används) 6 + en gemensam skrivning 1
+  assert.ok(calls.n <= 11, `för många anrop: ${calls.n}`);
   const valued = await db.get<{ n: number }>("SELECT COUNT(*) AS n FROM listings WHERE needs_value = 0 AND valued_at IS NOT NULL");
   assert.equal(valued?.n, 60);
   const priced = await db.get<{ n: number }>("SELECT COUNT(*) AS n FROM listings WHERE comp_count >= 1");
@@ -117,4 +117,18 @@ test("Car.info-kön fylls i ett anrop med nya bilar som har vinst, oavsett om de
   const rows = await db.all<{ regno: string }>("SELECT regno FROM carinfo_queue");
   assert.ok(rows.every((row) => row.regno.startsWith("FYN")));
   assert.equal(await queueCarinfoCandidates(db), 0);
+});
+
+test("jämförelsepoolen läses via modellindexet, inte genom att läsa alla aktiva bilar", async () => {
+  const db = await openDatabase(":memory:");
+  const plan = (await db.all<{ detail: string }>(
+    `EXPLAIN QUERY PLAN SELECT id FROM listings WHERE status = 'active' AND make_key = 'volvo' AND model_key = 'v40'
+     AND price >= 2500 AND year BETWEEN 2010 AND 2018`,
+  )).map((r) => r.detail).join(" ");
+  assert.match(plan, /ix_pool/);
+  const gone = (await db.all<{ detail: string }>(
+    `EXPLAIN QUERY PLAN SELECT id FROM listings WHERE status = 'gone' AND make_key = 'volvo' AND model_key = 'v40'
+     AND price >= 2500 AND year BETWEEN 2010 AND 2018 AND gone_at > 1`,
+  )).map((r) => r.detail).join(" ");
+  assert.match(gone, /ix_pool/);
 });

@@ -41,6 +41,7 @@ const ranLongEnough = Date.now() - started > budgetMs * 0.8;
   const token = process.env.GITHUB_TOKEN;
   if (repo && token) {
     const listed = await fetch(`https://api.github.com/repos/${repo}/actions/runs?status=queued&per_page=5`, {
+      signal: AbortSignal.timeout(20_000),
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
     });
     if (listed.ok) {
@@ -51,6 +52,7 @@ const ranLongEnough = Date.now() - started > budgetMs * 0.8;
   if (shouldChainCrawl({ ranLongEnough, queued }) && repo && token && process.env.CRAWL_CHAIN !== "0") {
     const response = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/crawl.yml/dispatches`, {
       method: "POST",
+      signal: AbortSignal.timeout(20_000),
       headers: {
         authorization: `Bearer ${token}`,
         accept: "application/vnd.github+json",

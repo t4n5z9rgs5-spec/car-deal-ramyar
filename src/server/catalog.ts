@@ -261,16 +261,29 @@ async function valueRows(db: Db, rows: Array<Record<string, any>>, now: number, 
     const years = members.map((row) => row.year).filter((year): year is number => typeof year === "number");
     let pool: Array<Record<string, any>> = [];
     if (years.length) {
-      pool = await db.all<Record<string, any>>(
-        `SELECT ${MARKET_COLUMNS}, url FROM listings WHERE make_key = ? AND model_key = ?
-         AND price >= 2500 AND year BETWEEN ? AND ?
-         AND (status = 'active' OR (status = 'gone' AND gone_at > ?))`,
+      // Två frågor med status = , så att ix_pool (status, make_key, model_key, year) används.
+      // Med "(status = 'active' OR (status = 'gone' ...))" valde SQLite MULTI-INDEX OR över
+      // ix_ui_price och läste alla ~135 000 aktiva bilar per modell (40–50 s i stället för < 1 s).
+      const lo = Math.min(...years) - 2;
+      const hi = Math.max(...years) + 2;
+      const active = await db.all<Record<string, any>>(
+        `SELECT ${MARKET_COLUMNS}, url FROM listings WHERE status = 'active' AND make_key = ? AND model_key = ?
+         AND price >= 2500 AND year BETWEEN ? AND ?`,
         first.makeKey,
         first.modelKey,
-        Math.min(...years) - 2,
-        Math.max(...years) + 2,
+        lo,
+        hi,
+      );
+      const gone = await db.all<Record<string, any>>(
+        `SELECT ${MARKET_COLUMNS}, url FROM listings WHERE status = 'gone' AND make_key = ? AND model_key = ?
+         AND price >= 2500 AND year BETWEEN ? AND ? AND gone_at > ?`,
+        first.makeKey,
+        first.modelKey,
+        lo,
+        hi,
         now - 120 * 86_400_000,
       );
+      pool = active.concat(gone);
     }
     const classicPool = pool.filter((row) => row.status === "active").map(toComp);
     const marketPool = pool.map(rowToMarket);
@@ -301,7 +314,9 @@ function materialChange(row: Record<string, any>, statement: Statement): boolean
   if (!oldValue !== !newValue) return true;
   if (oldValue && Math.abs(newValue - oldValue) / oldValue > 0.03) return true;
   if (Math.abs(Number(row.confidence ?? 0) - Number(next.confidence ?? 0)) >= 5) return true;
-  if ((row.market_version ?? null) == null && next.version != null) return true;
+  // En bil som värderats om med en ny modell ska få den nya modellens version, även om värdet blev nästan
+  // detsamma. Annars står den kvar med en äldre, mindre strikt värdering och räknas som säkert fynd.
+  if (next.version != null && (row.market_version ?? null) !== next.version) return true;
   return false;
 }
 
