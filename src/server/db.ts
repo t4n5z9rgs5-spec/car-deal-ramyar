@@ -2,6 +2,14 @@ import { openSql } from "./sql.js";
 import type { Db } from "./kv.js";
 import { UI_INDEXES, UI_TABLES } from "./ui-schema.js";
 
+/**
+ * Täckande index för fyndlistans filter, sortering och räkning. Utan det läser Turso hela tabellraden
+ * (med market_comps_json) för varje bil som ett filter prövar, 10–40 s för t.ex. miltal. Med det läses
+ * bara indexet, och bara de 30 bilar som visas hämtas ur tabellen.
+ * Kolumnerna finns först efter migreringen, därför skapas indexet i migrate().
+ */
+export const COVER_INDEX = `CREATE INDEX IF NOT EXISTS ix_f_cover ON listings(status, net_profit, mileage_mil, year, price, make_key, model_key, confidence, needs_value, unvalued_reason, market_version, market_flags, margin_pct, published_at, fuel, segment, price_drops, first_seen_at, location, id)`;
+
 export type { Db } from "./kv.js";
 export { getSettings, kvGet, kvSet, saveSettings } from "./kv.js";
 
@@ -34,6 +42,7 @@ export async function migrate(db: Db) {
   for (const [name, type] of ADDED_COLUMNS) {
     if (!have.has(name)) await db.exec(`ALTER TABLE listings ADD COLUMN ${name} ${type}`);
   }
+  await db.exec(COVER_INDEX);
 }
 
 const SCHEMA = `

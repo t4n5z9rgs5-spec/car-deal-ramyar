@@ -6,7 +6,16 @@ export class AuthError extends Error {}
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
   if (init?.body) headers.set("content-type", "application/json");
-  const response = await fetch(path, { ...init, headers, credentials: "same-origin" });
+  let response: Response;
+  try {
+    // Ett svar som aldrig kommer får inte lämna sidan i "Hämtar bilar…" för alltid.
+    response = await fetch(path, { ...init, headers, credentials: "same-origin", signal: init?.signal ?? AbortSignal.timeout(25_000) });
+  } catch (error) {
+    if ((error as Error)?.name === "TimeoutError" || (error as Error)?.name === "AbortError") {
+      throw new Error("Det tog för lång tid att hämta bilarna. Försök igen.");
+    }
+    throw new Error("Kunde inte nå servern. Kontrollera anslutningen och försök igen.");
+  }
   if (response.status === 401) throw new AuthError("auth");
   if (!response.ok) {
     const text = await response.text();

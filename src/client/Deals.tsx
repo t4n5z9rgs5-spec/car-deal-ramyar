@@ -153,6 +153,7 @@ export function DealsList({ threshold, onOpen }: { threshold: number; onOpen: (i
   const saved = useSavedFilters();
   const request = useRef(0);
   const key = filterToParams(filter).toString();
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => { persistFilter(filter); }, [filter]);
 
@@ -180,9 +181,10 @@ export function DealsList({ threshold, onOpen }: { threshold: number; onOpen: (i
     }, 220);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key]);
+  }, [key, attempt]);
 
   const loadMore = useCallback(() => {
+    // Efter ett fel laddar den automatiska rullningen inte om av sig själv (annars kan den fastna i en loop).
     if (loading || !hasMore) return;
     const id = request.current;
     setLoading(true);
@@ -207,11 +209,11 @@ export function DealsList({ threshold, onOpen }: { threshold: number; onOpen: (i
   const sentinel = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const node = sentinel.current;
-    if (!node || !hasMore) return;
+    if (!node || !hasMore || error) return;
     const observer = new IntersectionObserver((entries) => { if (entries[0]?.isIntersecting) loadMore(); }, { rootMargin: "600px" });
     observer.observe(node);
     return () => observer.disconnect();
-  }, [hasMore, loadMore]);
+  }, [hasMore, loadMore, error]);
 
   const toggleHeart = useCallback((deal: DealCard) => {
     const next = !deal.isFavorite;
@@ -310,7 +312,12 @@ export function DealsList({ threshold, onOpen }: { threshold: number; onOpen: (i
         {total != null ? <b>{num(total)}{capped ? "+" : ""} {total === 1 ? "bil" : "bilar"}</b> : null}
       </p>
 
-      {error ? <p className="error">{error}</p> : null}
+      {error ? (
+        <div className="empty">
+          <p className="error">{error}</p>
+          <button className="ghost" onClick={() => { if (items.length > 0) { setError(""); void loadMore(); } else setAttempt((n) => n + 1); }}>Försök igen</button>
+        </div>
+      ) : null}
       {loading && items.length === 0 ? <p>Hämtar bilar…</p> : null}
       {!loading && !error && items.length === 0 ? (
         <div className="empty">

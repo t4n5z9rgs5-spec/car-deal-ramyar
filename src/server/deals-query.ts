@@ -171,10 +171,15 @@ export async function queryDeals(db: Db, filter: DealFilter, page: number): Prom
   const built = buildDealQuery(filter, { threshold: settings.profitThreshold, minConfidence: settings.minConfidence });
   const safePage = Math.max(1, Math.floor(page) || 1);
   const offset = Math.min(MAX_OFFSET, (safePage - 1) * PAGE_SIZE);
+  // LIMIT och OFFSET skrivs som heltal i frågan, inte som parametrar. Med parametrar vet SQLite inte att
+  // gränsen är liten och sorterar alla träffar, och läser då hela tabellrader (t.ex. 20 s för sida 2 med miltal).
+  // Först väljs raderna ur det täckande indexet ix_f_cover, sedan hämtas bara de raderna ur tabellen.
   const rows = await db.all<Record<string, any>>(
     `SELECT ${CARD_COLUMNS}, EXISTS(SELECT 1 FROM favorites f WHERE f.listing_id = listings.id) AS is_fav
-     FROM listings WHERE ${built.listWhere} ORDER BY ${built.order} LIMIT ? OFFSET ?`,
-    ...built.args, PAGE_SIZE + 1, offset,
+     FROM listings WHERE rowid IN (
+       SELECT rid FROM (SELECT rowid AS rid FROM listings INDEXED BY ix_f_cover WHERE ${built.listWhere} ORDER BY ${built.order} LIMIT ${PAGE_SIZE + 1} OFFSET ${offset})
+     ) ORDER BY ${built.order}`,
+    ...built.args,
   );
   const hasMore = rows.length > PAGE_SIZE && offset < MAX_OFFSET;
   let total: number | null = null;
@@ -182,7 +187,7 @@ export async function queryDeals(db: Db, filter: DealFilter, page: number): Prom
   if (safePage === 1) {
     // Räkna aldrig hela tabellen: stoppa vid taket.
     const count = await db.get<{ n: number }>(
-      `SELECT COUNT(*) AS n FROM (SELECT 1 FROM listings WHERE ${built.where} LIMIT ${COUNT_CAP + 1})`,
+      `SELECT COUNT(*) AS n FROM (SELECT 1 FROM listings INDEXED BY ix_f_cover WHERE ${built.where} LIMIT ${COUNT_CAP + 1})`,
       ...built.args,
     );
     const n = Number(count?.n ?? 0);
