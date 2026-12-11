@@ -12,7 +12,7 @@ export async function hostedStatus(db: Db) {
     kvGet(db, "last_poll_ok_at"),
     kvGet(db, "last_poll_new"),
     kvGet(db, "seen_overlap"),
-    cached(db, "delay_stats", 10 * 60_000, () => delayStats(db)),
+    cached(db, "delay_stats", 60 * 60_000, () => delayStats(db)),
     kvGet(db, "last_sweep_done_at"),
     kvGet(db, "ever_completed_sweep"),
     kvGet(db, "market_summary"),

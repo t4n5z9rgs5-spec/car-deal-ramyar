@@ -152,7 +152,7 @@ export async function valuePending(db: Db, limit: number, now = Date.now()): Pro
 }
 
 /** Bilar med tillräcklig vinst läggs i Car.info-kön, de nyaste först. Ett anrop, oavsett om bilen kom från svep eller avläsning. */
-export async function queueCarinfoCandidates(db: Db, limit = 40, now = Date.now()): Promise<number> {
+export async function queueCarinfoCandidates(db: Db, limit = 40, now = Date.now(), lookbackMs = 2 * 86_400_000): Promise<number> {
   const settings = await getSettings(db);
   const result = await db.run(
     `INSERT OR IGNORE INTO carinfo_queue(regno, listing_id, reason, created_at, published_at)
@@ -163,7 +163,7 @@ export async function queueCarinfoCandidates(db: Db, limit = 40, now = Date.now(
      ORDER BY published_at DESC LIMIT ?`,
     now,
     settings.profitThreshold,
-    now - 2 * 86_400_000,
+    now - lookbackMs,
     now - 21 * 86_400_000,
     limit,
   );
@@ -561,11 +561,14 @@ export async function dropCarinfo(db: Db, regno: string) {
 /** Hur gammal en annons får vara (från publicering) för att ge notis. Äldre fynd visas i appen men ger ingen ny notis. */
 export const NOTIFY_WINDOW_MS = 6 * 3600_000;
 
-export async function notifyReady(db: Db, now = Date.now()): Promise<Array<Record<string, any>>> {
+export async function notifyReady(db: Db, now = Date.now(), onlyIds?: string[]): Promise<Array<Record<string, any>>> {
+  if (onlyIds && !onlyIds.length) return [];
   const settings = await getSettings(db);
   if (!settings.notifyEnabled) return [];
   const since = Number((await kvGet(db, "notify_after")) ?? 0);
   if (!since) return [];
+  // Med onlyIds prövas bara de bilar som just lästs in: några tiotal rader i stället för alla annonser från de senaste timmarna.
+  const idClause = onlyIds ? ` AND id IN (${onlyIds.map(() => "?").join(",")})` : "";
   return db.all(
     `SELECT id, heading, net_profit, price, location FROM listings
      WHERE status='active' AND notified_at IS NULL
@@ -575,11 +578,12 @@ export async function notifyReady(db: Db, now = Date.now()): Promise<Array<Recor
        AND COALESCE(market_flags, '') NOT LIKE '%leasing eller övertagande%' AND COALESCE(market_flags, '') NOT LIKE '%fel eller skada%'
        AND COALESCE(market_flags, '') NOT LIKE '%köpes eller byte%' AND COALESCE(market_flags, '') NOT LIKE '%utan moms%'
        AND first_seen_at >= ?
-       AND published_at >= ?
+       AND published_at >= ?${idClause}
      ORDER BY published_at DESC LIMIT 20`,
     // Sökningen följer index på publiceringstid och läser bara de senaste timmarnas annonser (hundratals rader)
     // i stället för alla ~10 000 med vinst över gränsen; det här körs flera gånger i minuten.
     settings.profitThreshold, settings.minConfidence, since, Math.max(since - 15 * 60 * 1000, now - NOTIFY_WINDOW_MS),
+    ...(onlyIds ?? []),
   );
 }
 
@@ -631,18 +635,26 @@ export async function backtestSummary(db: Db) {
   return { n: rows.length, medianAbsPct: mid(abs), medianSignedPct: mid(signed) };
 }
 
+/** Fördröjningsmåttet räknas på de senaste dygnen. Utan tidsgräns läste båda frågorna hela annonstabellen varje gång. */
+const DELAY_WINDOW_MS = 3 * 86_400_000;
+
 export async function delayStats(db: Db, now = Date.now()) {
   const since = Number((await kvGet(db, "notify_after")) ?? 0);
+  const from = now - DELAY_WINDOW_MS;
   const seen = await db.all<{ d: number }>(
     `SELECT first_seen_at - published_at AS d FROM listings
-     WHERE origin = 'incremental' AND published_at IS NOT NULL
+     WHERE status IN ('active', 'gone') AND published_at >= ?
+       AND origin = 'incremental' AND published_at IS NOT NULL
        AND first_seen_at >= ? AND first_seen_at >= published_at
        AND first_seen_at - published_at < 15 * 60 * 1000`,
-    since || now,
+    from,
+    Math.max(since || now, from),
   );
   const noted = await db.all<{ d: number }>(
     `SELECT notified_at - published_at AS d FROM listings
-     WHERE notified_at IS NOT NULL AND published_at IS NOT NULL AND notified_at >= published_at`,
+     WHERE status IN ('active', 'gone') AND published_at >= ?
+       AND notified_at IS NOT NULL AND published_at IS NOT NULL AND notified_at >= published_at`,
+    from,
   );
   return {
     seenSamples: seen.length,
@@ -973,7 +985,8 @@ function parseFlags(raw: unknown): string[] {
   }
 }
 
-const STATS_TTL_MS = 60 * 60 * 1000;
+/** Räkningen går igenom hela tabellen. Sex timmar räcker: den visas bara på täckningssidan och i hälsokontrollen. */
+const STATS_TTL_MS = Number(process.env.STATS_TTL_MS ?? 6 * 60 * 60 * 1000);
 
 export async function coverageSnapshot(db: Db, force = false) {
   const cachedAt = Number((await kvGet(db, "stats_at")) ?? 0);
@@ -988,19 +1001,26 @@ export async function coverageSnapshot(db: Db, force = false) {
       blocketTotal: number | null;
     };
   }
+  // Tre smala räkningar i stället för fyra breda: aktiva (täckande index), de med orsak (täckande index, bara icke-tomma)
+  // och de som väntar (ix_needs, få rader). Värderade = aktiva minus de två sista.
   const active = (await db.get<{ n: number }>("SELECT COUNT(*) AS n FROM listings WHERE status='active'"))?.n ?? 0;
-  const valued =
-    (await db.get<{ n: number }>(
-      "SELECT COUNT(*) AS n FROM listings WHERE status='active' AND needs_value=0 AND unvalued_reason IS NULL",
-    ))?.n ?? 0;
-  const waiting = (await db.get<{ n: number }>("SELECT COUNT(*) AS n FROM listings WHERE status='active' AND needs_value=1"))?.n ?? 0;
-  const reasons = await db.all<{ reason: string; n: number }>(
-    `SELECT COALESCE(unvalued_reason, 'Väntar på värdering') AS reason, COUNT(*) AS n
-     FROM listings WHERE status='active' AND (needs_value=1 OR unvalued_reason IS NOT NULL)
-     GROUP BY 1 ORDER BY n DESC`,
+  const withReason = await db.all<{ reason: string; n: number }>(
+    `SELECT unvalued_reason AS reason, COUNT(*) AS n FROM listings
+     WHERE status='active' AND unvalued_reason IS NOT NULL GROUP BY unvalued_reason`,
   );
+  const waitingRows = await db.all<{ reason: string | null; n: number }>(
+    `SELECT unvalued_reason AS reason, COUNT(*) AS n FROM listings INDEXED BY ix_needs
+     WHERE needs_value=1 AND status='active' GROUP BY unvalued_reason`,
+  );
+  const waiting = waitingRows.reduce((sum, row) => sum + Number(row.n), 0);
+  const counts = new Map<string, number>();
+  for (const row of withReason) counts.set(row.reason, Number(row.n));
+  for (const row of waitingRows) if (row.reason == null) counts.set("Väntar på värdering", (counts.get("Väntar på värdering") ?? 0) + Number(row.n));
+  const reasons = [...counts.entries()].map(([reason, n]) => ({ reason, n })).sort((a, b) => b.n - a.n);
+  const unvaluedTotal = reasons.reduce((sum, row) => sum + row.n, 0);
+  const valued = Math.max(0, Number(active) - unvaluedTotal);
   const blocketTotal = Number((await kvGet(db, "blocket_total")) ?? 0) || null;
-  const snapshot = { active, valued, waiting, unvalued: active - valued, reasons, blocketTotal };
+  const snapshot = { active, valued, waiting, unvalued: Number(active) - valued, reasons, blocketTotal };
   await kvSet(db, "stats_json", JSON.stringify(snapshot));
   await kvSet(db, "stats_at", String(Date.now()));
   return snapshot;

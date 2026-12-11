@@ -216,11 +216,11 @@ export type Facets = {
   locations: Array<{ value: string; n: number }>;
 };
 
-const FACET_TTL_MS = 60 * 60 * 1000;
+const FACET_TTL_MS = 6 * 60 * 60 * 1000;
 const facetMemory = new WeakMap<object, Facets>();
 
 /**
- * Räknar facetterna med tre genomläsningar och sparar resultatet i en timme,
+ * Räknar facetterna med tre genomläsningar och sparar resultatet i sex timmar,
  * både i minnet och i kv. Då kostar filtersidan nästan inga radläsningar i Turso.
  */
 export async function getFacets(db: Db, now = Date.now(), force = false): Promise<Facets> {

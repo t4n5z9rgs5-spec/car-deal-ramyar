@@ -248,7 +248,7 @@ async function tick(db: Db, blocket: BlocketClient, carinfo: CarinfoClient) {
   const valued = await valuePendingSteps(db);
   if (valued > 0) {
     runtime.phase = "värderar lagrade bilar";
-    await notifyDeals(db);
+    await notifyDeals(db, true);
   } else if (Date.now() + 20_000 < nextPollAt) {
     runtime.phase = "väntar på nya annonser";
     await queueCandidatesThrottled(db);
@@ -264,6 +264,8 @@ let marketCheckAt = 0;
 const MARKET_RETRAIN_MS = 24 * 60 * 60 * 1000;
 const MARKET_GROWTH_MS = 2 * 60 * 60 * 1000;
 let marketBackoffUntil = 0;
+/** REVALUE_OLD=1 slår på omvärdering av alla gamla annonser efter varje omträning (dyrt i Turso-läsningar). */
+const REVALUE_OLD = process.env.REVALUE_OLD === "1";
 /** Efter varje omvärderingssteg får svepet gå minst fyra sekunder, annars svälter omvärderingen svepet. */
 let marketChunkEndedAt = 0;
 
@@ -312,6 +314,12 @@ async function marketMaintenance(db: Db): Promise<boolean> {
     );
     version = summary.version;
   } else if (!version || (await kvGet(db, "market_revalued")) === version) {
+    return false;
+  }
+  if (!REVALUE_OLD) {
+    // Gamla annonser värderas inte om med varje ny modell (miljontals radläsningar). Nya annonser får alltid den senaste modellen.
+    await kvSet(db, "market_revalued", version);
+    console.log(`marknadsmodell: omvärdering av gamla annonser hoppas över (${version})`);
     return false;
   }
   const savedRaw = await kvGet(db, "market_revalue_progress");
@@ -373,7 +381,7 @@ async function runPoll(db: Db, blocket: BlocketClient) {
       // Annonserna är redan sparade. Går värderingen fel står de kvar som väntande och tas av valuePending.
       try {
         await valueListings(db, touched);
-        await notifyDeals(db, true);
+        await notifyDeals(db, true, touched);
         await offerCarinfo(db, touched);
       } catch (error) {
         console.log(`avläsning: värdering av ${touched.length} bilar gick fel, de står kvar som väntande: ${String((error as Error)?.message ?? error).slice(0, 160)}`);
@@ -475,7 +483,7 @@ async function drainCarinfo(db: Db, carinfo: CarinfoClient) {
       });
     }
     await valueListings(db, [job.listingId]);
-    await notifyDeals(db);
+    await notifyDeals(db, true, [job.listingId]);
   } catch (error) {
     console.error("car.info", error instanceof Error ? error.message : error);
   } finally {
@@ -501,25 +509,33 @@ async function valuePendingSteps(db: Db): Promise<number> {
 }
 
 let lastNotifyAt = 0;
-const NOTIFY_MIN_GAP_MS = 60_000;
+/**
+ * Den fullständiga notiskontrollen läser alla annonser från de senaste timmarna (flera tusen rader). Nya annonser kontrolleras
+ * direkt och billigt med sina egna id (se notifyDeals), så den här körs bara som skyddsnät för sådant som värderats på annat sätt.
+ */
+const NOTIFY_MIN_GAP_MS = Number(process.env.NOTIFY_FULL_GAP_MS ?? 15 * 60_000);
 let lastCandidatesAt = 0;
-const CANDIDATES_MIN_GAP_MS = 5 * 60_000;
+const CANDIDATES_MIN_GAP_MS = Number(process.env.CANDIDATES_GAP_MS ?? 20 * 60_000);
+const CANDIDATES_LOOKBACK_MS = 12 * 3600_000;
 
-/** Samma sökning som queueCarinfoCandidates men högst var femte minut (den läser tiotusentals rader). */
+/** Samma sökning som queueCarinfoCandidates men högst var 20:e minut och bara 12 timmar bakåt. Nya annonser köas direkt vid inläsningen (offerCarinfo). */
 async function queueCandidatesThrottled(db: Db) {
   if (Date.now() - lastCandidatesAt < CANDIDATES_MIN_GAP_MS) return;
   lastCandidatesAt = Date.now();
-  await queueCarinfoCandidates(db);
+  await queueCarinfoCandidates(db, 40, Date.now(), CANDIDATES_LOOKBACK_MS);
 }
 
-async function notifyDeals(db: Db, force = false) {
-  // Varje kontroll läser om fyndkandidaterna i databasen. Direkt efter nya annonser (force) körs den alltid,
-  // annars högst en gång i minuten, så att Turso-läsningarna håller sig inom gratiskvoten.
-  if (!force && Date.now() - lastNotifyAt < NOTIFY_MIN_GAP_MS) return;
-  lastNotifyAt = Date.now();
+/**
+ * ids: kontrollerar bara de bilarna (nyss inlästa eller nyss uppdaterade), alltid direkt.
+ * force utan ids: full kontroll nu. Annars full kontroll högst var 15:e minut.
+ */
+async function notifyDeals(db: Db, force = false, ids?: string[]) {
+  if (ids && !ids.length) return;
+  if (!ids && !force && Date.now() - lastNotifyAt < NOTIFY_MIN_GAP_MS) return;
+  if (!ids) lastNotifyAt = Date.now();
   const subs = await db.get<{ n: number }>("SELECT COUNT(*) AS n FROM push_subs");
   if (!subs?.n) return;
-  for (const row of await notifyReady(db)) {
+  for (const row of await notifyReady(db, Date.now(), ids)) {
     const profit = Math.round(row.net_profit ?? 0).toLocaleString("sv-SE");
     const price = Math.round(row.price ?? 0).toLocaleString("sv-SE");
     await sendPush(db, {
@@ -531,6 +547,41 @@ async function notifyDeals(db: Db, force = false) {
   }
 }
 
+/**
+ * Hur ofta hela Blocket går igenom. Det är den dyraste enskilda delen av databasläsningarna (tiotals miljoner rader per svep),
+ * och nya annonser hämtas ändå varje minut av avläsningen. Därför:
+ *  - kv-nyckeln sweep_interval_hours styr: ett tal i timmar (t.ex. 24 eller 168), 0 = aldrig (bara nödsvep).
+ *  - utan nyckel är svepet pausat till SWEEP_RESUME_AT (standard 2027-01-01, då gratiskvoten nollställs) och går sedan dagligen.
+ *  - ett nödsvep körs oavsett (högst ett per 48 h) när avläsningen tappat kontakten med kända annonser (incremental_cap = 1).
+ */
+const SWEEP_POLICY_TTL_MS = 5 * 60_000;
+let sweepPolicy: { at: number; hours: number | null; emergency: boolean } | null = null;
+
+export function resetSweepPolicy() {
+  sweepPolicy = null;
+}
+
+async function loadSweepPolicy(db: Db) {
+  if (sweepPolicy && Date.now() - sweepPolicy.at < SWEEP_POLICY_TTL_MS) return sweepPolicy;
+  const raw = await kvGet(db, "sweep_interval_hours");
+  const hours = raw == null || raw.trim() === "" || !Number.isFinite(Number(raw)) ? null : Number(raw);
+  const emergency = (await kvGet(db, "incremental_cap")) === "1";
+  sweepPolicy = { at: Date.now(), hours, emergency };
+  return sweepPolicy;
+}
+
+export async function sweepIntervalMs(db: Db, now = Date.now()): Promise<number> {
+  const policy = await loadSweepPolicy(db);
+  let interval: number;
+  if (policy.hours != null) interval = policy.hours > 0 ? policy.hours * 3600_000 : Infinity;
+  else {
+    const resume = Date.parse(process.env.SWEEP_RESUME_AT ?? "2027-01-01T00:00:00+01:00");
+    interval = now >= resume ? 24 * 3600_000 : Infinity;
+  }
+  if (policy.emergency) interval = Math.min(interval, 48 * 3600_000);
+  return interval;
+}
+
 async function sweepDue(db: Db): Promise<boolean> {
   if (live) return true;
   const running = await db.get("SELECT id FROM sweeps WHERE status = 'running' LIMIT 1");
@@ -538,7 +589,7 @@ async function sweepDue(db: Db): Promise<boolean> {
   if (forceSweep) return true;
   const last = Number((await kvGet(db, "last_sweep_done_at")) ?? 0);
   if (!last) return runtime.lastPollOkAt != null;
-  return Date.now() - last > 24 * 60 * 60 * 1000;
+  return Date.now() - last > (await sweepIntervalMs(db));
 }
 
 /** Svepet hålls i minnet. Pekaren (flera hundra kB) skrivs till databasen sällan, inte efter varje sida. */
