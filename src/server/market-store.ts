@@ -125,7 +125,9 @@ export async function loadTrainingRows(db: Db, now = Date.now()): Promise<Market
     for (let attempt = 0; ; attempt++) {
       try {
         rows = await db.all<Record<string, any>>(
-          `SELECT rowid AS rid, ${MARKET_COLUMNS} FROM listings
+          // NOT INDEXED: bara en sekventiell läsning av tabellen i rowid-ordning (en gång, ~138 000 rader). Med OR i WHERE valde
+          // SQLite MULTI-INDEX OR över status och läste om alla aktiva rader för varje sida om 4 000 (34 sidor, flera miljoner läsningar).
+          `SELECT rowid AS rid, ${MARKET_COLUMNS} FROM listings NOT INDEXED
            WHERE rowid > ? AND (status = 'active' OR (status = 'gone' AND gone_at > ?))
            ORDER BY rowid LIMIT ${TRAIN_PAGE}`,
           after,
