@@ -164,6 +164,8 @@ export async function crawlUntil(db: Db, blocket: BlocketClient, carinfo: Carinf
  * startar då en ny körning direkt, i stället för att vänta på vakthunden i upp till 12–15 minuter.
  */
 const TICK_HANG_MS = Number(process.env.TICK_HANG_MS ?? 6 * 60_000);
+/** Så länge utan lyckad avläsning (ms) innan processen avslutar sig själv. 0 = av. */
+const POLL_STALL_EXIT_MS = Number(process.env.POLL_STALL_EXIT_MS ?? 30 * 60_000);
 let tickStartedAt = 0;
 let watchdogTimer: NodeJS.Timeout | null = null;
 function startTickWatchdog() {
@@ -172,6 +174,14 @@ function startTickWatchdog() {
     if (tickStartedAt && Date.now() - tickStartedAt > TICK_HANG_MS) {
       console.log(`vakthund i processen: steget "${runtime.phase}" har stått stilla i ${Math.round((Date.now() - tickStartedAt) / 1000)} s. Avslutar så att en ny körning tar över.`);
       process.exit(3);
+    }
+    // Ingen lyckad avläsning på lång tid (Blocket svarar 403 mot just den här körningens IP-adress, eller något annat har fastnat):
+    // avsluta med fel så att steget "Start a new run if this one failed" startar en ny körning. Pausen på 15 min mot Blocket gäller
+    // fortfarande, och en ny körning väntar lika länge innan den ger upp, så det blir inga snabba omstarter mot Blocket.
+    const lastOk = runtime.lastPollOkAt ?? runtime.startedAt;
+    if (POLL_STALL_EXIT_MS > 0 && Date.now() - lastOk > POLL_STALL_EXIT_MS) {
+      console.log(`vakthund i processen: ingen lyckad avläsning på ${Math.round((Date.now() - lastOk) / 60_000)} min. Avslutar så att en ny körning tar över.`);
+      process.exit(4);
     }
   }, 15_000);
   watchdogTimer.unref();

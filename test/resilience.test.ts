@@ -68,6 +68,10 @@ test("vakthunden startar en körning när ingen pågår, och avbryter en som hä
   assert.equal(young.kind, "ok");
   const blocked = decideWatchdog({ now, lastPollOkAt: now - 20 * 60_000, blockedUntil: now + 600_000, runs: [{ id: 9, status: "in_progress", created_at: minutesAgo(now, 60) }] });
   assert.equal(blocked.kind, "ok");
+  // Pausen mot Blocket ger upp efter 45 min utan lyckad avläsning: då startas en ny körning (annan körare).
+  const stuckBlocked = decideWatchdog({ now, lastPollOkAt: now - 4 * 3600_000, blockedUntil: now + 600_000, runs: [{ id: 11, status: "in_progress", created_at: minutesAgo(now, 240) }] });
+  assert.equal(stuckBlocked.kind, "dispatch");
+  assert.deepEqual((stuckBlocked as { cancel?: number[] }).cancel, [11]);
   const queued = decideWatchdog({ now, lastPollOkAt: now - 20 * 60_000, blockedUntil: null, runs: [{ id: 10, status: "queued", created_at: minutesAgo(now, 2) }] });
   assert.equal(queued.kind, "ok");
 });

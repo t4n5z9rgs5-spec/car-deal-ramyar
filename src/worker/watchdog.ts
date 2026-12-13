@@ -24,6 +24,8 @@ const ACTIVE = new Set(["queued", "in_progress", "waiting", "pending", "requeste
 const STALE_POLL_MS = 5 * 60_000;
 /** Först när avläsningen stått stilla så här länge och körningen är minst lika gammal avbryts den. */
 const HUNG_MS = 12 * 60_000;
+/** Pausen mot Blocket får vara högst så här länge utan lyckad avläsning. Därefter startas en ny körning (på en annan körare), annars kan en körare som får 403 stå fast i timmar. */
+const BLOCKED_GIVE_UP_MS = 45 * 60_000;
 
 export function decideWatchdog(input: WatchdogInput): WatchdogAction {
   const active = input.runs.filter((run) => ACTIVE.has(run.status));
@@ -33,7 +35,7 @@ export function decideWatchdog(input: WatchdogInput): WatchdogAction {
   const blocked = input.blockedUntil != null && input.blockedUntil > input.now - 5 * 60_000;
   if (!active.length) return { kind: "dispatch", reason: "ingen körning pågår" };
   if (pollAge <= STALE_POLL_MS) return { kind: "ok", reason: "avläsningen är färsk" };
-  if (blocked) return { kind: "ok", reason: "Blocket har pausat oss, vi väntar utan att byta identitet" };
+  if (blocked && pollAge <= BLOCKED_GIVE_UP_MS) return { kind: "ok", reason: "Blocket har pausat oss, vi väntar utan att byta identitet" };
   if (inProgress.length && pollAge > HUNG_MS) {
     const oldEnough = inProgress.every((run) => input.now - Date.parse(run.run_started_at ?? run.created_at) > HUNG_MS);
     if (oldEnough) {
