@@ -247,3 +247,16 @@ test("notiser skickas inte för leasing eller annonser med fel och skada, även 
   assert.ok(!all.includes("h"), "leasing");
   assert.ok(!all.includes("i"), "fel eller skada");
 });
+
+test("Nyast och Alla i vinstordning går via index utan cache, så nya annonser syns direkt; smala eller dyra frågor cachas", async () => {
+  const { isWideQuery, newestEarlyStop } = await import("../src/server/deals-query.js");
+  const ctx = { threshold: 10_000, minConfidence: 70 };
+  const f = (query: string) => parseFilter(new URLSearchParams(query));
+  assert.equal(newestEarlyStop(f("view=all&sort=newest"), ctx), true);
+  assert.equal(isWideQuery(f("view=all&sort=newest"), ctx), false);
+  assert.equal(isWideQuery(f("view=all&sort=profit"), ctx), false);
+  assert.equal(isWideQuery(f("view=all&sort=price"), ctx), true);
+  assert.equal(isWideQuery(f("view=all&sort=newest&fuel=Diesel"), ctx), true);
+  assert.equal(isWideQuery(f("sort=newest&minProfit=2000"), ctx), false);
+  assert.equal(isWideQuery(f("sort=newest"), ctx), false);
+});

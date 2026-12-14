@@ -137,6 +137,9 @@ export function buildDealQuery(filter: DealFilter, ctx: QueryContext): BuiltQuer
  * så att samma vy inte läser ~137 000 rader varje gång den öppnas.
  */
 export function isWideQuery(filter: DealFilter, ctx: QueryContext): boolean {
+  if (newestEarlyStop(filter, ctx)) return false;
+  // Alla bilar i vinstordning läser indexet i sorteringens egen ordning och stannar efter en sida: billigt, ingen cache.
+  if (filter.view === "all" && filter.sort === "profit" && !hasNarrowFilter(filter) && (filter.minProfit == null || filter.minProfit < 5000)) return false;
   if (filter.view === "fynd" || filter.view === "osakra") return (filter.minProfit ?? ctx.threshold) < 5000;
   if (filter.minProfit != null && filter.minProfit >= 5000) return false;
   return true;
@@ -163,6 +166,26 @@ export type DealPage = {
   totalCapped: boolean;
 };
 
+/**
+ * "Nyast" utan smala filter (alla bilar, eller fynd med vinstgräns under 5 000) går att läsa i publiceringsindexet ix_ui_newest
+ * och stanna efter en sida (några hundra rader). Då behövs ingen cache, och nya annonser syns direkt i listan.
+ */
+function hasNarrowFilter(filter: DealFilter): boolean {
+  return Boolean(
+    filter.q || filter.makes.length || filter.models.length || filter.fuels.length || filter.gearboxes.length ||
+    filter.drives.length || filter.locations.length || filter.seller || filter.minConf != null || filter.sureOnly ||
+    filter.mileMin != null || filter.mileMax != null || filter.yearMin != null || filter.yearMax != null ||
+    filter.priceMin != null || filter.priceMax != null || filter.hideLeasing || filter.hideDefect || filter.since != null || filter.dropped,
+  );
+}
+
+export function newestEarlyStop(filter: DealFilter, ctx: QueryContext): boolean {
+  if (filter.sort !== "newest" || hasNarrowFilter(filter)) return false;
+  if (filter.view === "all") return filter.minProfit == null || filter.minProfit < 5000;
+  if (filter.view === "fynd" || filter.view === "osakra") return (filter.minProfit ?? ctx.threshold) < 5000;
+  return false;
+}
+
 const WIDE_TTL_MS = 2 * 60 * 60_000;
 
 export async function queryDeals(db: Db, filter: DealFilter, page: number): Promise<DealPage> {
@@ -185,13 +208,14 @@ async function queryDealsNow(db: Db, filter: DealFilter, page: number, settings:
   const built = buildDealQuery(filter, { threshold: settings.profitThreshold, minConfidence: settings.minConfidence });
   const safePage = Math.max(1, Math.floor(page) || 1);
   const offset = Math.min(MAX_OFFSET, (safePage - 1) * PAGE_SIZE);
+  const listIndex = newestEarlyStop(filter, { threshold: settings.profitThreshold, minConfidence: settings.minConfidence }) ? "ix_ui_newest" : "ix_f_cover";
   // LIMIT och OFFSET skrivs som heltal i frågan, inte som parametrar. Med parametrar vet SQLite inte att
   // gränsen är liten och sorterar alla träffar, och läser då hela tabellrader (t.ex. 20 s för sida 2 med miltal).
   // Först väljs raderna ur det täckande indexet ix_f_cover, sedan hämtas bara de raderna ur tabellen.
   const rows = await db.all<Record<string, any>>(
     `SELECT ${CARD_COLUMNS}, EXISTS(SELECT 1 FROM favorites f WHERE f.listing_id = listings.id) AS is_fav
      FROM listings WHERE rowid IN (
-       SELECT rid FROM (SELECT rowid AS rid FROM listings INDEXED BY ix_f_cover WHERE ${built.listWhere} ORDER BY ${built.order} LIMIT ${PAGE_SIZE + 1} OFFSET ${offset})
+       SELECT rid FROM (SELECT rowid AS rid FROM listings INDEXED BY ${listIndex} WHERE ${built.listWhere} ORDER BY ${built.order} LIMIT ${PAGE_SIZE + 1} OFFSET ${offset})
      ) ORDER BY ${built.order}`,
     ...built.args,
   );
